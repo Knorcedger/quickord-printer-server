@@ -14,3 +14,4 @@ testcode
 .claude
 log-spool.jsonl*
 autoupdate.shipped
+printer-macs.json

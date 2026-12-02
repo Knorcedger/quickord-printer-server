@@ -6,7 +6,7 @@ Node.js/TypeScript Express server (port 7810) that bridges the Quickord restaura
 
 ### Backend channel
 
-The server talks to the backend over a **single HTTP long-poll pull channel** (`pullClient.ts`): it polls for its venue's pending print jobs, runs each through `printJob.ts`, and reports outcomes back over HTTP. The same channel carries liveness, control ops (check printers / scan network / restart / update), test prints, and version reporting. When the pull channel is down the backend returns `PS_OFFLINE_NO_FALLBACK` and nothing prints; only venues on the backend's `LAN_FALLBACK_VENUE_IDS` get `PS_OFFLINE`, where the frontend falls back to a direct LAN HTTP call to this server's `/print-*` endpoints.
+The server talks to the backend over a **single HTTP long-poll pull channel** (`pullClient.ts`): it polls for its venue's pending print jobs, runs each through `printJob.ts`, and reports outcomes back over HTTP. The same channel carries liveness, control ops (check printers / scan network / restart / update), test prints, and version reporting. When the pull channel is down the backend returns `PS_OFFLINE_NO_FALLBACK` and nothing prints; the LAN print fallback was removed for every venue (backend `LAN_FALLBACK_VENUE_IDS` is no longer read).
 
 ## Tech Stack
 
@@ -32,7 +32,8 @@ src/
 │   ├── settings.ts             # Zod schemas, settings load/save to settings.json
 │   ├── common.ts               # Utilities: transliteration (tr), text formatting, images
 │   ├── modem.ts                # Serial modem for phone call routing
-│   ├── network.ts              # Network scanner for printer discovery
+│   ├── network.ts              # Network scanner for printer discovery, ARP table reader
+│   ├── printerAddress.ts       # Finds a network printer by MAC after DHCP moves it
 │   ├── logger.ts               # File logging with rotation
 │   ├── translations.ts         # i18n (EN, EL)
 │   └── interfaces.ts           # TypeScript interfaces
@@ -133,6 +134,7 @@ To change service config (start mode, dependencies, failure actions) on already-
 - **Transliteration**: All printed text passes through `tr(text, settings.transliterate)` from `common.ts`. When enabled, converts Greek → Latin characters. Every `printer.println()` / `printer.print()` call with translatable text must use this wrapper.
 - **Settings are per-printer**: Each printer in the `settings.json` array has its own configuration (categories, character set, transliterate, etc.)
 - **Settings come from the backend**: the database is the source of truth. Each poll echoes `syncedHash`; when it differs, the poll answer carries the full desired settings, applied by `applyDesiredSettings` and cached in `settings.json`.
+- **Moved printers are found by MAC**: after a successful TCP print the printer's MAC is read from the ARP table into `printer-macs.json` (keyed by printer id). When a print fails as `PRINTER_OFFLINE`, one /24 scan on port 9100 (shared per subnet, skipping printers mid-job) looks for that MAC at exactly one other IP that no configured printer uses; the job is retried there and the move is reported to the backend (`/print-jobs/printer-address`), which owns the IP. Until the new IP arrives in settings, jobs for the old IP are redirected locally for up to 10 minutes, only while the same printer is still configured there, and queue under the new IP. A MAC shared by several IPs (router, Wi-Fi extender) is never learned, and a MAC learned at another IP than the failing one is never searched for.
 - **LAN `/settings` is bootstrap-only**: `POST /settings` takes only `venueId` + `wsSecret` (`applyBootstrapIdentity`); printers/modems in the body are ignored. Another venue's push gets 403. `GET /settings` returns only `{ venueId, claimed, settingsHash, version }`.
 
 ## Related Repos

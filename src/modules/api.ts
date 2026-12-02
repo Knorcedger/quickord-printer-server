@@ -11,7 +11,7 @@ import {
 } from './http';
 import { FailureEpisode } from './failureEpisode';
 import logger from './logger';
-import { getVenueId } from './psIdentity';
+import { getVenueId, getWsSecret } from './psIdentity';
 
 nconf.argv().env().file({ file: './config.json' });
 
@@ -179,10 +179,23 @@ export const registerPrinterServerIp = async (
     );
   }
 
-  const res = await apiCall(
-    `mutation { updatePrinterServerIp(venueId: "${venueId}", ip: "${localIp}") { status ip } }`,
-    { suppressFailureLogs: opts.quiet }
-  );
+  // The secret proves this is the venue's own server; a backend older than
+  // the argument rejects it as unknown, so ask once more without it.
+  const secret = getWsSecret();
+  const mutation = (withSecret: boolean) =>
+    `mutation { updatePrinterServerIp(venueId: "${venueId}", ip: "${localIp}"${withSecret ? `, secret: ${JSON.stringify(secret)}` : ''}) { status ip } }`;
+  let res = await apiCall(mutation(Boolean(secret)), {
+    suppressFailureLogs: opts.quiet,
+  });
+
+  if (
+    secret &&
+    (res?.errors as { message?: string }[] | undefined)?.some((e) =>
+      String(e?.message).includes('Unknown argument "secret"')
+    )
+  ) {
+    res = await apiCall(mutation(false), { suppressFailureLogs: opts.quiet });
+  }
 
   if (res?.errors) {
     throw new Error(
