@@ -1706,14 +1706,12 @@ async function preserveLogs(installDir: string, stagingDir: string) {
     return;
   }
 
-  // Plus the unsent log spool, its update-log marker and the learned printer
-  // MACs (printerAddress.ts), which are relearnable but cost a missed print.
+  // Plus the unsent log spool and its update-log marker.
   const logs = names.filter(
     (n) =>
       /^(app|autoupdate)(\.\d+)?\.log$/.test(n) ||
       n === 'log-spool.jsonl' ||
-      n === 'autoupdate.shipped' ||
-      n === 'printer-macs.json'
+      n === 'autoupdate.shipped'
   );
   for (const name of logs) {
     try {

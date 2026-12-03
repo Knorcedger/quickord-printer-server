@@ -1,10 +1,8 @@
 /**
- * Finds a network printer again after DHCP gives it a new IP. A successful
- * print records the printer's MAC from the ARP table; when a later print can't
- * reach it, a subnet scan looks for that MAC at another IP. The backend owns the
- * IP: we report the move and only redirect jobs locally until it lands.
+ * Finds a network printer again after DHCP gives it a new IP. The backend owns
+ * the printer's IP and MAC: we report the MAC read from the ARP table, and when
+ * a print can't reach the printer a subnet scan looks for that MAC elsewhere.
  */
-import * as fs from 'node:fs';
 import logger from './logger';
 import scanNetworkForConnections, {
   checkPort,
@@ -15,15 +13,18 @@ import scanNetworkForConnections, {
 import { hasPendingPrinterJob } from './printerQueue';
 import { getSettings } from './settings';
 
-const CACHE_FILE = './printer-macs.json';
-// Re-read the ARP table for a printer that keeps printing at most this often.
+// Re-read the ARP table for a printer the backend has no MAC for at most this often.
 const LEARN_INTERVAL_MS = 10 * 60_000;
 // A printer that is simply off would otherwise cost a scan on every print.
 const SEARCH_COOLDOWN_MS = 3 * 60_000;
 // Long enough for the backend's new IP to reach every queued job.
 const OVERRIDE_TTL_MS = 10 * 60_000;
 
-type Entry = { ip: string; learnedAt: number; mac: string };
+type MacReporter = (report: {
+  ip: string;
+  mac: string;
+  printerId: string;
+}) => Promise<boolean>;
 type Reporter = (move: {
   mac: string;
   newIp: string;
@@ -31,7 +32,6 @@ type Reporter = (move: {
   printerId: string;
 }) => Promise<boolean | null>;
 
-let cache: null | Record<string, Entry> = null;
 const lastLearn = new Map<string, number>();
 const lastFailedSearch = new Map<string, number>();
 const searches = new Map<string, Promise<null | string>>();
@@ -40,29 +40,23 @@ const overrides = new Map<
   string,
   { expiry: number; ip: string; printerId: string }
 >();
+// MACs the backend took but whose settings have not come back yet.
+const reportedMacs = new Map<string, string>();
+let startupCheckDone = false;
 let reporter: null | Reporter = null;
+let macReporter: MacReporter | null = null;
 
 export function setPrinterAddressReporter(fn: Reporter): void {
   reporter = fn;
 }
 
-function loadCache(): Record<string, Entry> {
-  if (cache) return cache;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
-    cache = parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    cache = {};
-  }
-  return cache!;
+export function setPrinterMacReporter(fn: MacReporter): void {
+  macReporter = fn;
 }
 
-function saveCache(): void {
-  try {
-    fs.writeFileSync(CACHE_FILE, JSON.stringify(cache ?? {}, null, 2));
-  } catch (err) {
-    logger.warn('Could not save printer MAC cache:', err);
-  }
+// The MAC the backend has for this printer, as shipped in the settings.
+function storedMac(printerId: string): string | undefined {
+  return getSettings().printers.find((p) => String(p.id) === printerId)?.mac;
 }
 
 // The configured printer at this IP, only when exactly one printer uses it.
@@ -95,43 +89,93 @@ const configuredIps = (): Set<string> =>
       .filter(Boolean) as string[]
   );
 
-/** After a successful print to `ip`: remember which MAC answers there. */
+// The MAC answering at ip in this ARP table, unless several IPs share it: a
+// router or a Wi-Fi extender rewriting MACs, not the printer itself.
+function ownMacAt(table: Map<string, string>, ip: string): null | string {
+  const mac = table.get(ip);
+
+  if (!mac) return null;
+  const sharers = [...table.values()].filter((m) => m === mac).length;
+
+  if (sharers > 1) {
+    logger.warn(`Not using MAC ${mac} at ${ip}: ${sharers} IPs share it`);
+    return null;
+  }
+  return mac;
+}
+
+// Send the backend a MAC that differs from the one it has.
+async function reportMac(
+  printerId: string,
+  ip: string,
+  mac: string
+): Promise<void> {
+  if (!macReporter) return;
+
+  if (storedMac(printerId) === mac || reportedMacs.get(printerId) === mac)
+    return;
+  try {
+    if (await macReporter({ ip, mac, printerId })) {
+      reportedMacs.set(printerId, mac);
+      logger.info(`Reported MAC ${mac} for printer ${printerId} at ${ip}`);
+    } else {
+      logger.warn(`Backend refused MAC ${mac} for printer ${printerId}`);
+    }
+  } catch (err) {
+    logger.warn(`Reporting the MAC of printer ${printerId} failed:`, err);
+  }
+}
+
+/** After a successful print to `ip`: report its MAC if the backend has none. */
 export async function learnPrinterMac(ip: string): Promise<void> {
   try {
     const printerId = printerIdAt(ip);
 
-    if (!printerId || !isOnLocalSubnet(ip)) return;
+    if (!printerId || storedMac(printerId) || !isOnLocalSubnet(ip)) return;
 
     if (Date.now() - (lastLearn.get(ip) ?? 0) < LEARN_INTERVAL_MS) return;
     lastLearn.set(ip, Date.now());
 
-    const table = await readArpTable();
-    const mac = table.get(ip);
+    const mac = ownMacAt(await readArpTable(), ip);
 
-    if (!mac) return;
-    // A MAC answering for several IPs is a router or a Wi-Fi extender rewriting
-    // MACs, not the printer itself: matching on it could pick the wrong device.
-    const sharers = [...table.values()].filter((m) => m === mac).length;
-
-    if (sharers > 1) {
-      logger.warn(
-        `Not learning MAC ${mac} for printer at ${ip}: ${sharers} IPs share it`
-      );
-      return;
-    }
-
-    const entries = loadCache();
-    const before = entries[printerId];
-
-    if (before?.mac === mac && before.ip === ip) {
-      before.learnedAt = Date.now();
-    } else {
-      entries[printerId] = { ip, learnedAt: Date.now(), mac };
-      logger.info(`Learned MAC ${mac} for printer ${printerId} at ${ip}`);
-    }
-    saveCache();
+    if (mac) await reportMac(printerId, ip, mac);
   } catch (err) {
     logger.warn(`Learning the MAC of printer at ${ip} failed:`, err);
+  }
+}
+
+/**
+ * Once per process: re-read the MAC of every network printer, since a printer
+ * swapped at the same IP has another one. Printers mid-job are not probed.
+ */
+export async function checkPrinterMacsOnStartup(): Promise<void> {
+  if (startupCheckDone) return;
+  startupCheckDone = true;
+  try {
+    const targets = getSettings()
+      .printers.map((p) => p.ip)
+      .filter((ip): ip is string => Boolean(ip))
+      .filter(
+        (ip, i, all) =>
+          all.indexOf(ip) === i &&
+          printerIdAt(ip) &&
+          isOnLocalSubnet(ip) &&
+          !hasPendingPrinterJob(ip)
+      );
+
+    if (!targets.length) return;
+    // A connect fills the ARP table even when the printer refuses it.
+    await Promise.all(targets.map((ip) => checkPort(ip, 9100)));
+    const table = await readArpTable();
+
+    for (const ip of targets) {
+      const printerId = printerIdAt(ip);
+      const mac = ownMacAt(table, ip);
+
+      if (printerId && mac) await reportMac(printerId, ip, mac);
+    }
+  } catch (err) {
+    logger.warn('Checking printer MACs at startup failed:', err);
   }
 }
 
@@ -192,11 +236,11 @@ export async function findMovedPrinter(oldIp: string): Promise<null | string> {
   const printerId = printerIdAt(oldIp);
 
   if (!printerId || !isOnLocalSubnet(oldIp)) return null;
-  const entry = loadCache()[printerId];
+  // The backend drops the MAC when someone changes the IP, so a stored one
+  // always belongs to the printer at oldIp.
+  const mac = storedMac(printerId);
 
-  // Learned at another IP: the printer was re-pointed since, so its MAC may
-  // belong to a different device now.
-  if (!entry || entry.ip !== oldIp) return null;
+  if (!mac) return null;
 
   if (Date.now() - (lastFailedSearch.get(printerId) ?? 0) < SEARCH_COOLDOWN_MS)
     return null;
@@ -205,9 +249,9 @@ export async function findMovedPrinter(oldIp: string): Promise<null | string> {
 
   if (!search) {
     logger.info(
-      `Printer ${printerId} unreachable at ${oldIp}; looking for MAC ${entry.mac}`
+      `Printer ${printerId} unreachable at ${oldIp}; looking for MAC ${mac}`
     );
-    search = searchByMac(oldIp, entry.mac)
+    search = searchByMac(oldIp, mac)
       .catch((err) => {
         logger.warn(`Searching for printer ${printerId} failed:`, err);
         return null;
@@ -238,24 +282,21 @@ export async function confirmPrinterMove(
   newIp: string
 ): Promise<void> {
   const printerId = printerIdAt(oldIp);
-  const entries = loadCache();
-  const entry = printerId ? entries[printerId] : undefined;
+  const mac = printerId ? storedMac(printerId) : undefined;
 
-  if (!printerId || !entry) return;
+  if (!printerId || !mac) return;
 
   overrides.set(oldIp, {
     expiry: Date.now() + OVERRIDE_TTL_MS,
     ip: newIp,
     printerId,
   });
-  entries[printerId] = { ...entry, ip: newIp, learnedAt: Date.now() };
-  saveCache();
   logger.info(`Printer ${printerId} moved from ${oldIp} to ${newIp}`);
 
   if (!reporter) return;
   try {
     const updated = await reporter({
-      mac: entry.mac,
+      mac,
       newIp,
       oldIp,
       printerId,
@@ -264,8 +305,6 @@ export async function confirmPrinterMove(
     if (updated === false) {
       // The backend kept another IP (edited meanwhile): it wins.
       overrides.delete(oldIp);
-      entries[printerId] = entry;
-      saveCache();
       logger.warn(`Backend refused moving printer ${printerId} to ${newIp}`);
     }
   } catch (err) {
@@ -274,8 +313,10 @@ export async function confirmPrinterMove(
 }
 
 export function resetPrinterAddressForTests(): void {
-  cache = {};
   lastLearn.clear();
+  reportedMacs.clear();
+  startupCheckDone = false;
+  macReporter = null;
   lastFailedSearch.clear();
   searches.clear();
   subnetScans.clear();

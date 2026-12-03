@@ -3,7 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({
   arp: new Map<string, string>(),
   openPorts: new Set<string>(),
-  printers: [] as { id?: string; ip?: string }[],
+  printers: [] as { id?: string; ip?: string; mac?: string }[],
+  probed: [] as string[],
   pending: new Set<string>(),
   scans: 0,
   skipped: [] as string[],
@@ -13,13 +14,6 @@ const state = vi.hoisted(() => ({
 vi.mock('../src/modules/logger', () => ({
   __esModule: true,
   default: { debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
-}));
-
-vi.mock('node:fs', () => ({
-  readFileSync: () => {
-    throw new Error('no cache file');
-  },
-  writeFileSync: vi.fn(),
 }));
 
 vi.mock('../src/modules/printerQueue', () => ({
@@ -35,11 +29,10 @@ vi.mock('../src/modules/network', async (importOriginal) => {
     await importOriginal<typeof import('../src/modules/network')>();
   return {
     ...actual,
-    checkPort: async (ip: string, port: number) => ({
-      ip,
-      open: state.openPorts.has(ip),
-      port,
-    }),
+    checkPort: async (ip: string, port: number) => {
+      state.probed.push(ip);
+      return { ip, open: state.openPorts.has(ip), port };
+    },
     default: async (
       _subnet: string,
       _ports: number[],
@@ -56,6 +49,7 @@ vi.mock('../src/modules/network', async (importOriginal) => {
 });
 
 import {
+  checkPrinterMacsOnStartup,
   confirmPrinterMove,
   findMovedPrinter,
   learnPrinterMac,
@@ -63,6 +57,7 @@ import {
   resetPrinterAddressForTests,
   resolvePrinterIp,
   setPrinterAddressReporter,
+  setPrinterMacReporter,
 } from '../src/modules/printerAddress';
 
 const KITCHEN_MAC = '00:a6:2b:49:1c:36';
@@ -76,16 +71,17 @@ describe('printer address recovery', () => {
     ]);
     state.openPorts = new Set();
     state.printers = [
-      { id: 'kitchen', ip: '192.168.2.201' },
+      { id: 'kitchen', ip: '192.168.2.201', mac: KITCHEN_MAC },
       { id: 'cashier', ip: '192.168.2.200' },
     ];
     state.pending = new Set();
+    state.probed = [];
+    state.subnets = ['192.168.2'];
     state.scans = 0;
     state.skipped = [];
   });
 
   it('finds a printer by MAC at its new IP after DHCP moved it', async () => {
-    await learnPrinterMac('192.168.2.201');
     state.arp = new Map([
       ['192.168.2.1', 'aa:bb:cc:00:00:01'],
       ['192.168.2.29', KITCHEN_MAC],
@@ -95,21 +91,39 @@ describe('printer address recovery', () => {
     expect(await findMovedPrinter('192.168.2.201')).toBe('192.168.2.29');
   });
 
-  it('does nothing for a printer whose MAC it never learned', async () => {
+  it('does nothing for a printer the backend has no MAC for', async () => {
     expect(await findMovedPrinter('192.168.2.200')).toBeNull();
     expect(state.scans).toBe(0);
   });
 
-  it('refuses a MAC that answers for several IPs (extender or router)', async () => {
-    state.arp.set('192.168.2.50', KITCHEN_MAC);
+  it('reports the MAC of a printer the backend has none for, once', async () => {
+    const report = vi.fn(async () => true);
+    setPrinterMacReporter(report);
+    state.arp.set('192.168.2.200', 'aa:bb:cc:00:00:02');
+
+    await learnPrinterMac('192.168.2.200');
+    await learnPrinterMac('192.168.2.200');
     await learnPrinterMac('192.168.2.201');
 
-    expect(await findMovedPrinter('192.168.2.201')).toBeNull();
-    expect(state.scans).toBe(0);
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledWith({
+      ip: '192.168.2.200',
+      mac: 'aa:bb:cc:00:00:02',
+      printerId: 'cashier',
+    });
+  });
+
+  it('never reports a MAC that answers for several IPs (extender or router)', async () => {
+    const report = vi.fn(async () => true);
+    setPrinterMacReporter(report);
+    state.arp.set('192.168.2.200', 'aa:bb:cc:00:00:01');
+
+    await learnPrinterMac('192.168.2.200');
+
+    expect(report).not.toHaveBeenCalled();
   });
 
   it('refuses a match when the MAC is at two other IPs', async () => {
-    await learnPrinterMac('192.168.2.201');
     state.arp = new Map([
       ['192.168.2.29', KITCHEN_MAC],
       ['192.168.2.30', KITCHEN_MAC],
@@ -120,7 +134,6 @@ describe('printer address recovery', () => {
   });
 
   it('refuses a match whose port 9100 is closed', async () => {
-    await learnPrinterMac('192.168.2.201');
     state.arp = new Map([['192.168.2.29', KITCHEN_MAC]]);
 
     expect(await findMovedPrinter('192.168.2.201')).toBeNull();
@@ -128,15 +141,12 @@ describe('printer address recovery', () => {
 
   it('skips printers on another subnet than the PC', async () => {
     state.subnets = ['10.0.0'];
-    await learnPrinterMac('192.168.2.201');
-    state.subnets = ['192.168.2'];
 
     expect(await findMovedPrinter('192.168.2.201')).toBeNull();
     expect(state.scans).toBe(0);
   });
 
   it('scans once for concurrent failures and then cools down', async () => {
-    await learnPrinterMac('192.168.2.201');
     state.arp = new Map();
 
     const results = await Promise.all([
@@ -150,10 +160,9 @@ describe('printer address recovery', () => {
     expect(state.scans).toBe(1);
   });
 
-  it('does not search for a printer re-pointed since its MAC was learned', async () => {
-    await learnPrinterMac('192.168.2.201');
+  it('does not search for a printer re-pointed by hand (the backend dropped its MAC)', async () => {
     // The admin pointed the kitchen at another device; the old one still runs.
-    state.printers[0]!.ip = '192.168.2.202';
+    state.printers[0] = { id: 'kitchen', ip: '192.168.2.202' };
     state.openPorts.add('192.168.2.201');
 
     expect(await findMovedPrinter('192.168.2.202')).toBeNull();
@@ -161,7 +170,6 @@ describe('printer address recovery', () => {
   });
 
   it('refuses a MAC that also answers at another configured printer', async () => {
-    await learnPrinterMac('192.168.2.201');
     // Learned while the bar was out of the ARP table; an extender answers for both.
     state.arp = new Map([['192.168.2.200', KITCHEN_MAC]]);
     state.openPorts.add('192.168.2.200');
@@ -170,9 +178,7 @@ describe('printer address recovery', () => {
   });
 
   it('shares one scan between printers and skips printers that are printing', async () => {
-    state.arp.set('192.168.2.200', 'aa:bb:cc:00:00:02');
-    await learnPrinterMac('192.168.2.201');
-    await learnPrinterMac('192.168.2.200');
+    state.printers[1]!.mac = 'aa:bb:cc:00:00:02';
     state.pending = new Set(['192.168.2.200']);
     state.arp = new Map();
 
@@ -186,7 +192,6 @@ describe('printer address recovery', () => {
   });
 
   it('cools down after a retry at the found IP failed', async () => {
-    await learnPrinterMac('192.168.2.201');
     noteMoveRetryFailed('192.168.2.201');
 
     expect(await findMovedPrinter('192.168.2.201')).toBeNull();
@@ -194,7 +199,6 @@ describe('printer address recovery', () => {
   });
 
   it('drops the redirect once another printer is configured at the old IP', async () => {
-    await learnPrinterMac('192.168.2.201');
     setPrinterAddressReporter(async () => true);
     await confirmPrinterMove('192.168.2.201', '192.168.2.29');
 
@@ -207,7 +211,6 @@ describe('printer address recovery', () => {
   });
 
   it('redirects later jobs and reports the move to the backend', async () => {
-    await learnPrinterMac('192.168.2.201');
     const reporter = vi.fn(async () => true);
     setPrinterAddressReporter(reporter);
 
@@ -223,8 +226,7 @@ describe('printer address recovery', () => {
     expect(resolvePrinterIp('192.168.2.200')).toBe('192.168.2.200');
   });
 
-  it('drops the redirect and the moved MAC when the backend refuses the move', async () => {
-    await learnPrinterMac('192.168.2.201');
+  it('drops the redirect when the backend refuses the move', async () => {
     setPrinterAddressReporter(async () => false);
 
     await confirmPrinterMove('192.168.2.201', '192.168.2.29');
@@ -237,7 +239,6 @@ describe('printer address recovery', () => {
   });
 
   it('keeps the redirect when the backend cannot be reached', async () => {
-    await learnPrinterMac('192.168.2.201');
     setPrinterAddressReporter(async () => {
       throw new Error('offline');
     });
@@ -245,6 +246,35 @@ describe('printer address recovery', () => {
     await confirmPrinterMove('192.168.2.201', '192.168.2.29');
 
     expect(resolvePrinterIp('192.168.2.201')).toBe('192.168.2.29');
+  });
+  it('re-reads every printer at startup and reports only a changed MAC', async () => {
+    const report = vi.fn(async () => true);
+    setPrinterMacReporter(report);
+    // Another printer now answers at the kitchen's IP; the cashier has none stored.
+    state.arp = new Map([
+      ['192.168.2.201', '00:a6:2b:49:1c:99'],
+      ['192.168.2.200', 'aa:bb:cc:00:00:02'],
+    ]);
+
+    await checkPrinterMacsOnStartup();
+    await checkPrinterMacsOnStartup();
+
+    expect(state.probed.sort()).toEqual(['192.168.2.200', '192.168.2.201']);
+    expect(report.mock.calls.map(([r]) => r)).toEqual([
+      { ip: '192.168.2.201', mac: '00:a6:2b:49:1c:99', printerId: 'kitchen' },
+      { ip: '192.168.2.200', mac: 'aa:bb:cc:00:00:02', printerId: 'cashier' },
+    ]);
+  });
+
+  it('sends nothing at startup when the MACs match and skips busy printers', async () => {
+    const report = vi.fn(async () => true);
+    setPrinterMacReporter(report);
+    state.pending = new Set(['192.168.2.200']);
+
+    await checkPrinterMacsOnStartup();
+
+    expect(state.probed).toEqual(['192.168.2.201']);
+    expect(report).not.toHaveBeenCalled();
   });
 });
 

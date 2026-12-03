@@ -30,7 +30,11 @@ import {
 import scanNetworkForConnections from './network';
 import { setVerboseUntil } from './logShipper';
 import { checkPrinters } from './printer';
-import { setPrinterAddressReporter } from './printerAddress';
+import {
+  checkPrinterMacsOnStartup,
+  setPrinterAddressReporter,
+  setPrinterMacReporter,
+} from './printerAddress';
 import { executePrintJob } from './printJob';
 import {
   getPrinterVersion,
@@ -566,6 +570,8 @@ async function loop(): Promise<void> {
       const polledAt = Date.now();
       const delivered = await pollOnce();
       markFirstPoll();
+      // Settings are in sync now; no-op after the first time.
+      void checkPrinterMacsOnStartup();
       authFailureLogged = false;
       pollFailures.succeed();
 
@@ -617,6 +623,23 @@ setPrinterAddressReporter(async (move) => {
   const data = await postJson(
     '/print-jobs/printer-address',
     { ...move, secret: getWsSecret(), venueId: getVenueId() },
+    { timeoutMs: 15_000 }
+  );
+
+  if (data?.ok !== true) {
+    throw new Error(
+      typeof data?.error === 'string' ? data.error : 'not acknowledged'
+    );
+  }
+  return data.updated === true;
+});
+
+// A MAC read at a printer's IP goes to the backend, which ships it back in the
+// settings. Resolves whether the backend stored it.
+setPrinterMacReporter(async (report) => {
+  const data = await postJson(
+    '/print-jobs/printer-mac',
+    { ...report, secret: getWsSecret(), venueId: getVenueId() },
     { timeoutMs: 15_000 }
   );
 
