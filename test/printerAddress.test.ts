@@ -49,6 +49,7 @@ vi.mock('../src/modules/network', async (importOriginal) => {
 });
 
 import {
+  checkMissingPrinterMacs,
   checkPrinterMacsOnStartup,
   confirmPrinterMove,
   findMovedPrinter,
@@ -58,6 +59,7 @@ import {
   resolvePrinterIp,
   setPrinterAddressReporter,
   setPrinterMacReporter,
+  withPrinterMacs,
 } from '../src/modules/printerAddress';
 
 const KITCHEN_MAC = '00:a6:2b:49:1c:36';
@@ -275,6 +277,71 @@ describe('printer address recovery', () => {
 
     expect(state.probed).toEqual(['192.168.2.201']);
     expect(report).not.toHaveBeenCalled();
+  });
+
+  it('after new settings reports only printers without a MAC, without a print', async () => {
+    const report = vi.fn(async () => true);
+    setPrinterMacReporter(report);
+    state.arp.set('192.168.2.200', 'aa:bb:cc:00:00:02');
+
+    await checkMissingPrinterMacs();
+
+    expect(state.probed).toEqual(['192.168.2.200']);
+    expect(report).toHaveBeenCalledExactlyOnceWith({
+      ip: '192.168.2.200',
+      mac: 'aa:bb:cc:00:00:02',
+      printerId: 'cashier',
+    });
+  });
+
+  it('reports the same MAC again once settings come back without it (IP edited)', async () => {
+    const report = vi.fn(async () => true);
+    setPrinterMacReporter(report);
+    state.arp.set('192.168.2.200', 'aa:bb:cc:00:00:02');
+
+    await learnPrinterMac('192.168.2.200');
+    await learnPrinterMac('192.168.2.200');
+    expect(report).toHaveBeenCalledTimes(1);
+
+    await checkMissingPrinterMacs();
+    expect(report).toHaveBeenCalledTimes(2);
+  });
+
+  it('runs the startup and settings checks one after the other', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    setPrinterMacReporter(async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return true;
+    });
+    state.arp.set('192.168.2.200', 'aa:bb:cc:00:00:02');
+
+    await Promise.all([checkMissingPrinterMacs(), checkPrinterMacsOnStartup()]);
+
+    expect(maxInFlight).toBe(1);
+  });
+
+  it('adds each scanned printer its own MAC, never a shared one', async () => {
+    state.arp = new Map([
+      ['192.168.2.1', 'aa:bb:cc:00:00:01'],
+      ['192.168.2.50', 'aa:bb:cc:00:00:01'],
+      ['192.168.2.201', KITCHEN_MAC],
+    ]);
+
+    expect(
+      await withPrinterMacs([
+        { ip: '192.168.2.201', port: 9100 },
+        { ip: '192.168.2.50', port: 9100 },
+        { ip: '192.168.2.77', port: 9100 },
+      ])
+    ).toEqual([
+      { ip: '192.168.2.201', mac: KITCHEN_MAC, port: 9100 },
+      { ip: '192.168.2.50', port: 9100 },
+      { ip: '192.168.2.77', port: 9100 },
+    ]);
   });
 });
 

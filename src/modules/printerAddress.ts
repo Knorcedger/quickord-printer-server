@@ -144,38 +144,79 @@ export async function learnPrinterMac(ip: string): Promise<void> {
   }
 }
 
+// Read and report the MAC of every network printer, or only of those the
+// backend has none for. Printers mid-job are not probed.
+async function checkPrinterMacs(onlyMissing: boolean): Promise<void> {
+  const targets = getSettings()
+    .printers.filter((p) => !onlyMissing || (p.id && !p.mac))
+    .map((p) => p.ip)
+    .filter((ip): ip is string => Boolean(ip))
+    .filter(
+      (ip, i, all) =>
+        all.indexOf(ip) === i &&
+        printerIdAt(ip) &&
+        isOnLocalSubnet(ip) &&
+        !hasPendingPrinterJob(ip)
+    );
+
+  if (!targets.length) return;
+  // A connect fills the ARP table even when the printer refuses it.
+  await Promise.all(targets.map((ip) => checkPort(ip, 9100)));
+  const table = await readArpTable();
+
+  for (const ip of targets) {
+    const printerId = printerIdAt(ip);
+    const mac = ownMacAt(table, ip);
+
+    if (printerId && mac) await reportMac(printerId, ip, mac);
+  }
+}
+
+// One check at a time, so the startup and settings checks never report twice.
+let macChecks: Promise<void> = Promise.resolve();
+
+function queueMacCheck(onlyMissing: boolean, label: string): Promise<void> {
+  macChecks = macChecks
+    .then(() => checkPrinterMacs(onlyMissing))
+    .catch((err) => logger.warn(`Checking printer MACs ${label} failed:`, err));
+  return macChecks;
+}
+
 /**
  * Once per process: re-read the MAC of every network printer, since a printer
- * swapped at the same IP has another one. Printers mid-job are not probed.
+ * swapped at the same IP has another one.
  */
-export async function checkPrinterMacsOnStartup(): Promise<void> {
-  if (startupCheckDone) return;
+export function checkPrinterMacsOnStartup(): Promise<void> {
+  if (startupCheckDone) return macChecks;
   startupCheckDone = true;
+  return queueMacCheck(false, 'at startup');
+}
+
+/**
+ * New settings applied. A printer without a MAC in them is new (often from a
+ * scan) or had its IP edited, which drops the MAC: report it without waiting
+ * for a print. What was reported before is in the settings now, or was dropped.
+ */
+export function checkMissingPrinterMacs(): Promise<void> {
+  reportedMacs.clear();
+  lastLearn.clear();
+  return queueMacCheck(true, 'after new settings');
+}
+
+/** Scan results with the MAC each one answers with, when it has its own. */
+export async function withPrinterMacs<T extends { ip: string }>(
+  found: T[]
+): Promise<({ mac?: string } & T)[]> {
+  if (!found.length) return found;
   try {
-    const targets = getSettings()
-      .printers.map((p) => p.ip)
-      .filter((ip): ip is string => Boolean(ip))
-      .filter(
-        (ip, i, all) =>
-          all.indexOf(ip) === i &&
-          printerIdAt(ip) &&
-          isOnLocalSubnet(ip) &&
-          !hasPendingPrinterJob(ip)
-      );
-
-    if (!targets.length) return;
-    // A connect fills the ARP table even when the printer refuses it.
-    await Promise.all(targets.map((ip) => checkPort(ip, 9100)));
     const table = await readArpTable();
-
-    for (const ip of targets) {
-      const printerId = printerIdAt(ip);
-      const mac = ownMacAt(table, ip);
-
-      if (printerId && mac) await reportMac(printerId, ip, mac);
-    }
+    return found.map((f) => {
+      const mac = ownMacAt(table, f.ip);
+      return mac ? { ...f, mac } : f;
+    });
   } catch (err) {
-    logger.warn('Checking printer MACs at startup failed:', err);
+    logger.warn('Reading the MACs of scanned printers failed:', err);
+    return found;
   }
 }
 
@@ -316,6 +357,7 @@ export function resetPrinterAddressForTests(): void {
   lastLearn.clear();
   reportedMacs.clear();
   startupCheckDone = false;
+  macChecks = Promise.resolve();
   macReporter = null;
   lastFailedSearch.clear();
   searches.clear();

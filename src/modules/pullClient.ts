@@ -31,9 +31,11 @@ import scanNetworkForConnections from './network';
 import { setVerboseUntil } from './logShipper';
 import { checkPrinters } from './printer';
 import {
+  checkMissingPrinterMacs,
   checkPrinterMacsOnStartup,
   setPrinterAddressReporter,
   setPrinterMacReporter,
+  withPrinterMacs,
 } from './printerAddress';
 import { executePrintJob } from './printJob';
 import {
@@ -420,6 +422,7 @@ async function pollOnce(): Promise<boolean> {
       );
     } else {
       settingsApplyFailures.succeed();
+      void checkMissingPrinterMacs();
     }
   }
 
@@ -466,7 +469,7 @@ function dispatchJob(job: {
           job.jobId,
           'success',
           undefined,
-          await scanNetworkForConnections()
+          await withPrinterMacs(await scanNetworkForConnections())
         )
       );
       return;
