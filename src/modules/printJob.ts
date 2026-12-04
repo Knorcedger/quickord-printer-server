@@ -14,7 +14,14 @@ import {
 } from 'node-thermal-printer';
 import { isUSBPrinterOnline } from './common';
 import logger from './logger';
-import { enqueuePrinterJob } from './printerQueue';
+import {
+  confirmPrinterMove,
+  findMovedPrinter,
+  learnPrinterMac,
+  noteMoveRetryFailed,
+  resolvePrinterIp,
+} from './printerAddress';
+import { enqueuePrinterJob, runOnPrinterQueue } from './printerQueue';
 
 const SOCKET_TIMEOUT = 5000;
 
@@ -161,9 +168,9 @@ export function executePrintJob(
 
   const buffer = Buffer.from(data, 'base64');
 
-  // Key the queue by the physical target (ip for TCP, device path for local);
-  // printerQueueKey in printer.ts must match so LAN fallback prints share it.
-  const queueKey = printerIp || printerPort!;
+  // Key the queue by the physical target (ip for TCP, device path for local),
+  // after any redirect to a moved printer's new IP.
+  const queueKey = (printerIp && resolvePrinterIp(printerIp)) || printerPort!;
   const queuedAt = Date.now();
   enqueuePrinterJob(queueKey, async () => {
     logger.debug(
@@ -171,15 +178,26 @@ export function executePrintJob(
     );
     let target: string;
     let dispatch: Promise<unknown>;
+    // A printer the backend still has at an old IP may have been found moved
+    // while this job waited (printerAddress.ts).
+    const ip = printerIp ? resolvePrinterIp(printerIp) : undefined;
+    const parsed = printerPort ? parseInt(printerPort, 10) : NaN;
+    const port = Number.isFinite(parsed) ? parsed : 9100;
+    // Another IP than this queue's has its own queue: send through it, so two
+    // jobs never hold connections to one printer at once.
+    const sendTo = (targetIp: string) =>
+      targetIp === queueKey
+        ? sendToPrinter(targetIp, port, buffer)
+        : runOnPrinterQueue(targetIp, () =>
+            sendToPrinter(targetIp, port, buffer)
+          );
 
-    if (printerIp) {
-      const parsed = printerPort ? parseInt(printerPort, 10) : NaN;
-      const port = Number.isFinite(parsed) ? parsed : 9100;
-      target = `${printerIp}:${port}`;
+    if (ip) {
+      target = `${ip}:${port}`;
       logger.info(
         `Received print job ${jobId} for ${target} (${buffer.length} bytes)`
       );
-      dispatch = sendToPrinter(printerIp, port, buffer);
+      dispatch = sendTo(ip);
     } else {
       target = printerPort!;
       logger.info(
@@ -192,6 +210,8 @@ export function executePrintJob(
       await dispatch;
       logger.info(`Print job ${jobId} sent successfully to ${target}`);
       reportResult(jobId, 'success');
+
+      if (ip) void learnPrinterMac(ip);
     } catch (err: any) {
       logger.error(`Print job ${jobId} failed for ${target}:`, err);
       // Surface a STABLE code, never the raw socket message. A printer that's
@@ -200,7 +220,31 @@ export function executePrintJob(
       // stale ARP entry is flushed), but to the user it's the same condition:
       // the printer is unreachable. The frontend maps PRINTER_OFFLINE to one
       // translated toast.
-      reportResult(jobId, 'failed', classifyPrinterError(err));
+      const code = classifyPrinterError(err);
+
+      // DHCP may have given the printer a new IP: look for its MAC and retry
+      // there once before giving up.
+      const newIp =
+        ip && code === 'PRINTER_OFFLINE' ? await findMovedPrinter(ip) : null;
+
+      if (ip && newIp) {
+        try {
+          await sendTo(newIp);
+          logger.info(
+            `Print job ${jobId} sent successfully to ${newIp}:${port} (printer moved from ${ip})`
+          );
+          reportResult(jobId, 'success');
+          void confirmPrinterMove(ip, newIp);
+          return;
+        } catch (retryErr) {
+          noteMoveRetryFailed(ip);
+          logger.error(
+            `Print job ${jobId} retry at ${newIp}:${port} failed:`,
+            retryErr
+          );
+        }
+      }
+      reportResult(jobId, 'failed', code);
     }
   });
 }

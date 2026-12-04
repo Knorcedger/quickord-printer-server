@@ -1,0 +1,122 @@
+import { EventEmitter } from 'node:events';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const state = vi.hoisted(() => ({
+  connects: [] as string[],
+  reachable: new Set<string>(),
+}));
+
+vi.mock('../src/modules/logger', () => ({
+  __esModule: true,
+  default: { debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
+}));
+
+vi.mock('../src/modules/common', () => ({ isUSBPrinterOnline: vi.fn() }));
+
+// A printer that accepts the connection closes it after the write; one that
+// doesn't answer errors the way a dead DHCP lease does.
+vi.mock('node:net', () => ({
+  connect: ({ host }: { host: string }, onConnect: () => void) => {
+    state.connects.push(host);
+    const socket = Object.assign(new EventEmitter(), {
+      destroy: vi.fn(),
+      end: () => setImmediate(() => socket.emit('close')),
+      setTimeout: vi.fn(),
+      write: (_data: Buffer, cb: () => void) => cb(),
+    });
+    setImmediate(() => {
+      if (state.reachable.has(host)) onConnect();
+      else
+        socket.emit(
+          'error',
+          Object.assign(new Error('unreachable'), { code: 'EHOSTUNREACH' })
+        );
+    });
+    return socket;
+  },
+}));
+
+const address = vi.hoisted(() => ({
+  confirmPrinterMove: vi.fn(async () => {}),
+  findMovedPrinter: vi.fn(async (): Promise<null | string> => null),
+  learnPrinterMac: vi.fn(async () => {}),
+  noteMoveRetryFailed: vi.fn(),
+  resolvePrinterIp: vi.fn((ip: string) => ip),
+}));
+vi.mock('../src/modules/printerAddress', () => address);
+
+import { executePrintJob } from '../src/modules/printJob';
+
+function print(printerIp: string) {
+  return new Promise<{ error?: string; status: string }>((resolve) => {
+    executePrintJob(
+      { data: Buffer.from('hi').toString('base64'), jobId: 'j1', printerIp },
+      (_jobId, status, error) => resolve({ error, status })
+    );
+  });
+}
+
+describe('print to a printer that moved', () => {
+  beforeEach(() => {
+    state.connects = [];
+    state.reachable = new Set();
+    vi.clearAllMocks();
+    address.findMovedPrinter.mockResolvedValue(null);
+    address.resolvePrinterIp.mockImplementation((ip: string) => ip);
+  });
+
+  it('retries at the IP the MAC search found and reports the move', async () => {
+    state.reachable.add('192.168.2.29');
+    address.findMovedPrinter.mockResolvedValue('192.168.2.29');
+
+    expect(await print('192.168.2.201')).toEqual({
+      error: undefined,
+      status: 'success',
+    });
+    expect(state.connects).toEqual(['192.168.2.201', '192.168.2.29']);
+    expect(address.confirmPrinterMove).toHaveBeenCalledWith(
+      '192.168.2.201',
+      '192.168.2.29'
+    );
+  });
+
+  it('cools the search down when the retry at the found IP fails too', async () => {
+    address.findMovedPrinter.mockResolvedValue('192.168.2.29');
+
+    expect((await print('192.168.2.201')).status).toBe('failed');
+    expect(state.connects).toEqual(['192.168.2.201', '192.168.2.29']);
+    expect(address.noteMoveRetryFailed).toHaveBeenCalledWith('192.168.2.201');
+    expect(address.confirmPrinterMove).not.toHaveBeenCalled();
+  });
+
+  it('queues a redirected job with the jobs already sent to the new IP', async () => {
+    state.reachable.add('192.168.3.29');
+    address.resolvePrinterIp.mockImplementation((ip: string) =>
+      ip === '192.168.3.201' ? '192.168.3.29' : ip
+    );
+    const { hasPendingPrinterJob } =
+      await import('../src/modules/printerQueue');
+
+    const redirected = print('192.168.3.201');
+    expect(hasPendingPrinterJob('192.168.3.29')).toBe(true);
+    expect(hasPendingPrinterJob('192.168.3.201')).toBe(false);
+    expect((await redirected).status).toBe('success');
+    expect(state.connects).toEqual(['192.168.3.29']);
+  });
+
+  it('fails as offline when no moved printer is found', async () => {
+    expect(await print('192.168.2.200')).toEqual({
+      error: 'PRINTER_OFFLINE',
+      status: 'failed',
+    });
+    expect(address.confirmPrinterMove).not.toHaveBeenCalled();
+  });
+
+  it('learns the MAC after a successful print', async () => {
+    state.reachable.add('192.168.2.200');
+
+    expect((await print('192.168.2.200')).status).toBe('success');
+    expect(address.learnPrinterMac).toHaveBeenCalledWith('192.168.2.200');
+    expect(address.findMovedPrinter).not.toHaveBeenCalled();
+  });
+});

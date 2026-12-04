@@ -30,6 +30,13 @@ import {
 import scanNetworkForConnections from './network';
 import { setVerboseUntil } from './logShipper';
 import { checkPrinters } from './printer';
+import {
+  checkMissingPrinterMacs,
+  checkPrinterMacsOnStartup,
+  setPrinterAddressReporter,
+  setPrinterMacReporter,
+  withPrinterMacs,
+} from './printerAddress';
 import { executePrintJob } from './printJob';
 import {
   getPrinterVersion,
@@ -415,6 +422,7 @@ async function pollOnce(): Promise<boolean> {
       );
     } else {
       settingsApplyFailures.succeed();
+      void checkMissingPrinterMacs();
     }
   }
 
@@ -461,7 +469,7 @@ function dispatchJob(job: {
           job.jobId,
           'success',
           undefined,
-          await scanNetworkForConnections()
+          await withPrinterMacs(await scanNetworkForConnections())
         )
       );
       return;
@@ -565,6 +573,8 @@ async function loop(): Promise<void> {
       const polledAt = Date.now();
       const delivered = await pollOnce();
       markFirstPoll();
+      // Settings are in sync now; no-op after the first time.
+      void checkPrinterMacsOnStartup();
       authFailureLogged = false;
       pollFailures.succeed();
 
@@ -609,6 +619,40 @@ function startLoop(): void {
     if (running) startLoop();
   });
 }
+
+// A printer found at a new IP (printerAddress.ts) is moved in the backend,
+// which owns the IP. Resolves whether the backend took the move.
+setPrinterAddressReporter(async (move) => {
+  const data = await postJson(
+    '/print-jobs/printer-address',
+    { ...move, secret: getWsSecret(), venueId: getVenueId() },
+    { timeoutMs: 15_000 }
+  );
+
+  if (data?.ok !== true) {
+    throw new Error(
+      typeof data?.error === 'string' ? data.error : 'not acknowledged'
+    );
+  }
+  return data.updated === true;
+});
+
+// A MAC read at a printer's IP goes to the backend, which ships it back in the
+// settings. Resolves whether the backend stored it.
+setPrinterMacReporter(async (report) => {
+  const data = await postJson(
+    '/print-jobs/printer-mac',
+    { ...report, secret: getWsSecret(), venueId: getVenueId() },
+    { timeoutMs: 15_000 }
+  );
+
+  if (data?.ok !== true) {
+    throw new Error(
+      typeof data?.error === 'string' ? data.error : 'not acknowledged'
+    );
+  }
+  return data.updated === true;
+});
 
 // Start the pull loop. Idempotent — a second call while already running no-ops.
 // Also resumes after pausePullClient(); a loop still finishing its held poll

@@ -240,6 +240,8 @@ export const PrinterSettings = z.object({
     })
     .optional()
     .default(''),
+  // The MAC the backend has for the printer at ip (printerAddress.ts).
+  mac: z.string().optional(),
   name: z
     .string({
       invalid_type_error: 'printer name must be a string.',
