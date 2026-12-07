@@ -32,9 +32,12 @@ type Reporter = (move: {
   printerId: string;
 }) => Promise<boolean | null>;
 
+// Where a search found a printer, with the identity it searched for.
+export type PrinterMove = { mac: string; newIp: string; printerId: string };
+
 const lastLearn = new Map<string, number>();
 const lastFailedSearch = new Map<string, number>();
-const searches = new Map<string, Promise<null | string>>();
+const searches = new Map<string, Promise<null | PrinterMove>>();
 const subnetScans = new Map<string, Promise<unknown>>();
 const overrides = new Map<
   string,
@@ -273,7 +276,9 @@ async function searchByMac(oldIp: string, mac: string): Promise<null | string> {
  * finds its MAC at exactly one other address, else null. One search per
  * printer at a time, and none again for a while after one finds nothing.
  */
-export async function findMovedPrinter(oldIp: string): Promise<null | string> {
+export async function findMovedPrinter(
+  oldIp: string
+): Promise<null | PrinterMove> {
   const printerId = printerIdAt(oldIp);
 
   if (!printerId || !isOnLocalSubnet(oldIp)) return null;
@@ -297,14 +302,26 @@ export async function findMovedPrinter(oldIp: string): Promise<null | string> {
         logger.warn(`Searching for printer ${printerId} failed:`, err);
         return null;
       })
-      .then((ip) => {
-        if (!ip) lastFailedSearch.set(printerId, Date.now());
-        return ip;
+      .then((newIp) => {
+        if (!newIp) lastFailedSearch.set(printerId, Date.now());
+        return newIp ? { mac, newIp, printerId } : null;
       })
       .finally(() => searches.delete(printerId));
     searches.set(printerId, search);
   }
   return search;
+}
+
+/**
+ * Settings can change while a search or a queue wait runs: a found move only
+ * holds while the same printer and MAC are still configured at `oldIp`.
+ */
+export function isMoveCurrent(oldIp: string, move: PrinterMove): boolean {
+  return (
+    printerIdAt(oldIp) === move.printerId &&
+    storedMac(move.printerId) === move.mac &&
+    !configuredIps().has(move.newIp)
+  );
 }
 
 /** The retry at the found IP failed too: don't search again for a while. */
@@ -315,17 +332,16 @@ export function noteMoveRetryFailed(oldIp: string): void {
 }
 
 /**
- * A retry at `newIp` printed: send later jobs for `oldIp` there and ask the
+ * A retry at the found IP printed: send later jobs for `oldIp` there and ask the
  * backend to move the printer, which ships the new IP on the next poll.
  */
 export async function confirmPrinterMove(
   oldIp: string,
-  newIp: string
+  move: PrinterMove
 ): Promise<void> {
-  const printerId = printerIdAt(oldIp);
-  const mac = printerId ? storedMac(printerId) : undefined;
+  const { mac, newIp, printerId } = move;
 
-  if (!printerId || !mac) return;
+  if (!isMoveCurrent(oldIp, move)) return;
 
   overrides.set(oldIp, {
     expiry: Date.now() + OVERRIDE_TTL_MS,

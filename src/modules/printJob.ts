@@ -17,6 +17,7 @@ import logger from './logger';
 import {
   confirmPrinterMove,
   findMovedPrinter,
+  isMoveCurrent,
   learnPrinterMac,
   noteMoveRetryFailed,
   resolvePrinterIp,
@@ -24,6 +25,9 @@ import {
 import { enqueuePrinterJob, runOnPrinterQueue } from './printerQueue';
 
 const SOCKET_TIMEOUT = 5000;
+
+// The printer a search ran for is no longer the one configured at that IP.
+class StaleMoveError extends Error {}
 
 // Collapse the various ways an unreachable printer fails into a single stable
 // code the frontend can translate. EHOSTDOWN/EHOSTUNREACH/ENETUNREACH (host or
@@ -185,12 +189,14 @@ export function executePrintJob(
     const port = Number.isFinite(parsed) ? parsed : 9100;
     // Another IP than this queue's has its own queue: send through it, so two
     // jobs never hold connections to one printer at once.
-    const sendTo = (targetIp: string) =>
-      targetIp === queueKey
-        ? sendToPrinter(targetIp, port, buffer)
-        : runOnPrinterQueue(targetIp, () =>
-            sendToPrinter(targetIp, port, buffer)
-          );
+    // `stillValid` runs at the head of that queue, right before any bytes go.
+    const sendTo = (targetIp: string, stillValid?: () => boolean) => {
+      const send = async () => {
+        if (stillValid && !stillValid()) throw new StaleMoveError();
+        await sendToPrinter(targetIp, port, buffer);
+      };
+      return targetIp === queueKey ? send() : runOnPrinterQueue(targetIp, send);
+    };
 
     if (ip) {
       target = `${ip}:${port}`;
@@ -224,24 +230,32 @@ export function executePrintJob(
 
       // DHCP may have given the printer a new IP: look for its MAC and retry
       // there once before giving up.
-      const newIp =
+      const move =
         ip && code === 'PRINTER_OFFLINE' ? await findMovedPrinter(ip) : null;
 
-      if (ip && newIp) {
+      if (ip && move) {
+        const { newIp } = move;
+
         try {
-          await sendTo(newIp);
+          await sendTo(newIp, () => isMoveCurrent(ip, move));
           logger.info(
             `Print job ${jobId} sent successfully to ${newIp}:${port} (printer moved from ${ip})`
           );
           reportResult(jobId, 'success');
-          void confirmPrinterMove(ip, newIp);
+          void confirmPrinterMove(ip, move);
           return;
         } catch (retryErr) {
-          noteMoveRetryFailed(ip);
-          logger.error(
-            `Print job ${jobId} retry at ${newIp}:${port} failed:`,
-            retryErr
-          );
+          if (retryErr instanceof StaleMoveError) {
+            logger.warn(
+              `Print job ${jobId} not retried at ${newIp}: the printer at ${ip} changed while it was searched for`
+            );
+          } else {
+            noteMoveRetryFailed(ip);
+            logger.error(
+              `Print job ${jobId} retry at ${newIp}:${port} failed:`,
+              retryErr
+            );
+          }
         }
       }
       reportResult(jobId, 'failed', code);

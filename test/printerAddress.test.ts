@@ -53,6 +53,7 @@ import {
   checkPrinterMacsOnStartup,
   confirmPrinterMove,
   findMovedPrinter,
+  isMoveCurrent,
   learnPrinterMac,
   noteMoveRetryFailed,
   resetPrinterAddressForTests,
@@ -63,6 +64,7 @@ import {
 } from '../src/modules/printerAddress';
 
 const KITCHEN_MAC = '00:a6:2b:49:1c:36';
+const MOVE = { mac: KITCHEN_MAC, newIp: '192.168.2.29', printerId: 'kitchen' };
 
 describe('printer address recovery', () => {
   beforeEach(() => {
@@ -90,7 +92,7 @@ describe('printer address recovery', () => {
     ]);
     state.openPorts.add('192.168.2.29');
 
-    expect(await findMovedPrinter('192.168.2.201')).toBe('192.168.2.29');
+    expect(await findMovedPrinter('192.168.2.201')).toEqual(MOVE);
   });
 
   it('does nothing for a printer the backend has no MAC for', async () => {
@@ -193,6 +195,46 @@ describe('printer address recovery', () => {
     expect(state.skipped).toEqual(['192.168.2.200']);
   });
 
+  it('holds a found move only while the same printer and MAC stay configured', async () => {
+    expect(isMoveCurrent('192.168.2.201', MOVE)).toBe(true);
+
+    // Re-pointed by hand: the backend dropped the MAC.
+    state.printers[0] = { id: 'kitchen', ip: '192.168.2.202' };
+    expect(isMoveCurrent('192.168.2.201', MOVE)).toBe(false);
+
+    // Another printer took the old IP.
+    state.printers[0] = { id: 'pass', ip: '192.168.2.201', mac: KITCHEN_MAC };
+    expect(isMoveCurrent('192.168.2.201', MOVE)).toBe(false);
+
+    // Same printer, swapped device.
+    state.printers[0] = {
+      id: 'kitchen',
+      ip: '192.168.2.201',
+      mac: 'aa:bb:cc:00:00:09',
+    };
+    expect(isMoveCurrent('192.168.2.201', MOVE)).toBe(false);
+
+    // The found IP now belongs to a configured printer.
+    state.printers[0] = {
+      id: 'kitchen',
+      ip: '192.168.2.201',
+      mac: KITCHEN_MAC,
+    };
+    state.printers[1] = { id: 'bar', ip: '192.168.2.29' };
+    expect(isMoveCurrent('192.168.2.201', MOVE)).toBe(false);
+  });
+
+  it('reports no move once the printer was re-pointed after the search', async () => {
+    const reporter = vi.fn(async () => true);
+    setPrinterAddressReporter(reporter);
+    state.printers[0] = { id: 'kitchen', ip: '192.168.2.202' };
+
+    await confirmPrinterMove('192.168.2.201', MOVE);
+
+    expect(reporter).not.toHaveBeenCalled();
+    expect(resolvePrinterIp('192.168.2.201')).toBe('192.168.2.201');
+  });
+
   it('cools down after a retry at the found IP failed', async () => {
     noteMoveRetryFailed('192.168.2.201');
 
@@ -202,7 +244,7 @@ describe('printer address recovery', () => {
 
   it('drops the redirect once another printer is configured at the old IP', async () => {
     setPrinterAddressReporter(async () => true);
-    await confirmPrinterMove('192.168.2.201', '192.168.2.29');
+    await confirmPrinterMove('192.168.2.201', MOVE);
 
     state.printers = [
       { id: 'kitchen', ip: '192.168.2.29' },
@@ -216,7 +258,7 @@ describe('printer address recovery', () => {
     const reporter = vi.fn(async () => true);
     setPrinterAddressReporter(reporter);
 
-    await confirmPrinterMove('192.168.2.201', '192.168.2.29');
+    await confirmPrinterMove('192.168.2.201', MOVE);
 
     expect(reporter).toHaveBeenCalledWith({
       mac: KITCHEN_MAC,
@@ -231,13 +273,16 @@ describe('printer address recovery', () => {
   it('drops the redirect when the backend refuses the move', async () => {
     setPrinterAddressReporter(async () => false);
 
-    await confirmPrinterMove('192.168.2.201', '192.168.2.29');
+    await confirmPrinterMove('192.168.2.201', MOVE);
 
     expect(resolvePrinterIp('192.168.2.201')).toBe('192.168.2.201');
     // Still known at the old IP, so a later failure there searches again.
     state.arp = new Map([['192.168.2.30', KITCHEN_MAC]]);
     state.openPorts.add('192.168.2.30');
-    expect(await findMovedPrinter('192.168.2.201')).toBe('192.168.2.30');
+    expect(await findMovedPrinter('192.168.2.201')).toEqual({
+      ...MOVE,
+      newIp: '192.168.2.30',
+    });
   });
 
   it('keeps the redirect when the backend cannot be reached', async () => {
@@ -245,7 +290,7 @@ describe('printer address recovery', () => {
       throw new Error('offline');
     });
 
-    await confirmPrinterMove('192.168.2.201', '192.168.2.29');
+    await confirmPrinterMove('192.168.2.201', MOVE);
 
     expect(resolvePrinterIp('192.168.2.201')).toBe('192.168.2.29');
   });
