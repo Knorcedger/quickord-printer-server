@@ -32,6 +32,7 @@ src/
 │   ├── settings.ts             # Zod schemas, settings load/save to settings.json
 │   ├── common.ts               # Utilities: transliteration (tr), text formatting, images
 │   ├── modem.ts                # Serial modem for phone call routing
+│   ├── netDiagnostics.ts       # One-line network probe logged when a poll outage starts
 │   ├── network.ts              # Network scanner for printer discovery
 │   ├── logger.ts               # File logging with rotation
 │   ├── translations.ts         # i18n (EN, EL)
@@ -133,6 +134,7 @@ To change service config (start mode, dependencies, failure actions) on already-
 - **Transliteration**: All printed text passes through `tr(text, settings.transliterate)` from `common.ts`. When enabled, converts Greek → Latin characters. Every `printer.println()` / `printer.print()` call with translatable text must use this wrapper.
 - **Settings are per-printer**: Each printer in the `settings.json` array has its own configuration (categories, character set, transliterate, etc.)
 - **Settings come from the backend**: the database is the source of truth. Each poll echoes `syncedHash`; when it differs, the poll answer carries the full desired settings, applied by `applyDesiredSettings` and cached in `settings.json`.
+- **Poll outages log a network probe**: when fetch and curl both fail a poll with no HTTP answer, `netDiagnostics.ts` logs one `network diagnostics` warn line per episode: local IPv4s, default gateway ping (Windows only), DNS for the backend host, TCP to each resolved backend address, and TCP to `1.1.1.1:443`. It runs off the poll loop and never delays a retry.
 - **LAN `/settings` is bootstrap-only**: `POST /settings` takes only `venueId` + `wsSecret` (`applyBootstrapIdentity`); printers/modems in the body are ignored. Another venue's push gets 403. `GET /settings` returns only `{ venueId, claimed, settingsHash, version }`.
 
 ## Related Repos

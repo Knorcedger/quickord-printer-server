@@ -483,6 +483,8 @@ export const tryFetchWithFallback = async <T>(
         {
           ...ctx,
           fetchAttempts,
+          // 6 = DNS, 7 = connect refused, 28 = timeout; -s leaves stderr empty.
+          curlExitCode: curlErr?.code,
           curlStderr: curlErr?.stderr || curlErr?.message,
         },
         'curl fallback also failed'
