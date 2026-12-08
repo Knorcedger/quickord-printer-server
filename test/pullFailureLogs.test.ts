@@ -27,6 +27,9 @@ vi.mock('../src/modules/network', () => ({
   __esModule: true,
   default: vi.fn(),
 }));
+vi.mock('../src/modules/netDiagnostics', () => ({
+  logNetDiagnostics: vi.fn(async () => {}),
+}));
 vi.mock('../src/modules/printer', () => ({ checkPrinters: vi.fn() }));
 vi.mock('../src/modules/printJob', () => ({ executePrintJob: vi.fn() }));
 
@@ -57,7 +60,12 @@ const load = async () => {
     await import('../src/modules/pullClient');
   const http: Http = await import('../src/modules/http');
   const logger: Logger = (await import('../src/modules/logger')).default;
+  const netDiagnostics: typeof import('../src/modules/netDiagnostics') =
+    await import('../src/modules/netDiagnostics');
   return {
+    logNetDiagnostics: netDiagnostics.logNetDiagnostics as MockedFunction<
+      typeof netDiagnostics.logNetDiagnostics
+    >,
     logger: logger as Mocked<Logger>,
     pullClient,
     tryFetch: http.tryFetchWithFallback as MockedFunction<
@@ -148,6 +156,38 @@ describe('pull loop failure logging', () => {
         .slice(callsBefore)
         .filter((call) => !(call[0] as any).suppressFailureLogs).length
     ).toBeGreaterThan(0);
+  });
+
+  it('runs network diagnostics once per transport-failure episode', async () => {
+    const { logNetDiagnostics, pullClient, tryFetch } = await load();
+    tryFetch.mockRejectedValue(
+      Object.assign(new Error('fetch and curl both failed'), {
+        fetchFailure: { curlOk: false },
+      })
+    );
+
+    pullClient.initPullClient();
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
+
+    expect(tryFetch.mock.calls.length).toBeGreaterThan(50);
+    expect(logNetDiagnostics).toHaveBeenCalledTimes(1);
+    expect(logNetDiagnostics).toHaveBeenCalledWith(
+      'https://backend.test/print-jobs/poll'
+    );
+  });
+
+  it('skips network diagnostics when the backend answered with an error', async () => {
+    const { logNetDiagnostics, pullClient, tryFetch } = await load();
+    tryFetch.mockRejectedValue(
+      Object.assign(new Error('fetch and curl both failed'), {
+        fetchFailure: { curlOk: false, responseStatus: 502 },
+      })
+    );
+
+    pullClient.initPullClient();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(logNetDiagnostics).not.toHaveBeenCalled();
   });
 
   it('does not let an auth rejection inflate the next outage count', async () => {
