@@ -14,6 +14,9 @@ const NETWORK_DOWN_CODES = new Set([
   'EHOSTUNREACH',
 ]);
 
+// 6 = could not resolve host, 7 = could not connect.
+const CURL_NETWORK_DOWN_EXIT_CODES = new Set([6, 7]);
+
 export interface FetchFailureDetails {
   // Set by callers tracking consecutive fallbacks (the pull loop).
   consecutiveFallbacks?: number;
@@ -118,8 +121,15 @@ const ensureSocketReuseTracing = (): void => {
   }
 };
 
-const isNetworkDown = (err: any, responseStatus?: number): boolean => {
+const isNetworkDown = (
+  err: any,
+  responseStatus?: number,
+  curlExitCode?: unknown
+): boolean => {
   if (responseStatus !== undefined) return false;
+
+  // A fetch aborted by its timeout has no code; curl's exit code still tells.
+  if (CURL_NETWORK_DOWN_EXIT_CODES.has(curlExitCode as number)) return true;
   const code = extractErrorCode(err);
   return code !== undefined && NETWORK_DOWN_CODES.has(code);
 };
@@ -152,13 +162,14 @@ const finalize = (
   timings: Pick<
     FetchFailureDetails,
     'curlDurationMs' | 'fetchDurationMs' | 'socketReused'
-  > = {}
+  > = {},
+  curlExitCode?: unknown
 ): FetchFailureDetails => ({
   ...ctx,
   ...timings,
   fetchAttempts,
   curlOk,
-  networkDown: isNetworkDown(fetchErr, ctx.responseStatus),
+  networkDown: isNetworkDown(fetchErr, ctx.responseStatus, curlExitCode),
 });
 
 const sleep = (ms: number): Promise<void> =>
@@ -494,11 +505,18 @@ export const tryFetchWithFallback = async <T>(
       `fetch and curl both failed for ${method} ${url}: ${fetchErr?.message}`
     );
     wrapped.cause = fetchErr;
-    wrapped.fetchFailure = finalize(ctx, fetchErr, fetchAttempts, false, {
-      curlDurationMs: Date.now() - curlStartedAt,
-      fetchDurationMs,
-      socketReused,
-    });
+    wrapped.fetchFailure = finalize(
+      ctx,
+      fetchErr,
+      fetchAttempts,
+      false,
+      {
+        curlDurationMs: Date.now() - curlStartedAt,
+        fetchDurationMs,
+        socketReused,
+      },
+      curlErr?.code
+    );
     throw wrapped;
   }
 };
