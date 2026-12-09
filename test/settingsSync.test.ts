@@ -307,6 +307,23 @@ describe('settings hash sync', () => {
     expect(getSettings().printers[1]?.optionSpacing).toBe(true);
   });
 
+  it('keeps printOrderLogo from the backend and defaults it off', async () => {
+    await applyDesiredSettings(
+      {
+        ...desired,
+        printers: [
+          desired.printers[0],
+          { ...desired.printers[0], networkName: 'bar', printOrderLogo: true },
+        ],
+      },
+      { authoritative: true, hash: 'abc123', source: 'pull channel' }
+    );
+
+    expect(getSyncedHash()).toBe('abc123');
+    expect(getSettings().printers[0]?.printOrderLogo).toBe(false);
+    expect(getSettings().printers[1]?.printOrderLogo).toBe(true);
+  });
+
   it('keeps hideOptionTitles from the backend and defaults it off', async () => {
     await applyDesiredSettings(
       {

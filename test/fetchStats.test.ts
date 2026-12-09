@@ -202,3 +202,53 @@ describe('fetch stats line', () => {
     http.resetFetchStatsForTests();
   });
 });
+
+describe('networkDown on a failure curl could not rescue', () => {
+  const abortError = () =>
+    Object.assign(new Error('This operation was aborted'), {
+      name: 'AbortError',
+    });
+
+  const failBoth = async (fetchErr: unknown, curlErr: unknown) => {
+    const { http } = await load();
+    const err: any = await http
+      .tryFetchWithFallback({
+        curlFn: async () => {
+          throw curlErr;
+        },
+        fetchFn: async () => {
+          throw fetchErr;
+        },
+        method: 'POST',
+        suppressFailureLogs: true,
+        url: URL_A,
+      })
+      .catch((e) => e);
+    http.resetFetchStatsForTests();
+    return err.fetchFailure;
+  };
+
+  it('reads curl exit 6/7 when the aborted fetch carries no code', async () => {
+    for (const code of [6, 7]) {
+      const failure = await failBoth(
+        abortError(),
+        Object.assign(new Error('Command failed: curl'), { code })
+      );
+      expect(failure.networkDown).toBe(true);
+    }
+  });
+
+  it('stays false on a curl timeout or an HTTP answer', async () => {
+    const timedOut = await failBoth(
+      abortError(),
+      Object.assign(new Error('Command failed: curl'), { code: 28 })
+    );
+    expect(timedOut.networkDown).toBe(false);
+
+    const answered = await failBoth(
+      Object.assign(new Error('HTTP 502 Bad Gateway'), { responseStatus: 502 }),
+      Object.assign(new Error('Command failed: curl'), { code: 6 })
+    );
+    expect(answered.networkDown).toBe(false);
+  });
+});

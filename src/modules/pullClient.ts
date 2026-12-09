@@ -27,6 +27,7 @@ import {
   tryFetchWithFallback,
   withTempJsonPayload,
 } from './http';
+import { logNetDiagnostics } from './netDiagnostics';
 import scanNetworkForConnections from './network';
 import { setVerboseUntil } from './logShipper';
 import { checkPrinters } from './printer';
@@ -56,6 +57,11 @@ import logger from './logger';
 // genuinely hangs is cut by Heroku's 30s router timeout into an HTTP 503, which
 // arrives as a status error rather than an abort.
 const POLL_TIMEOUT_MS = 45_000;
+
+// fetch and curl both failed without any HTTP answer.
+const isTransportFailure = (err: any): boolean =>
+  !!err?.fetchFailure && err.fetchFailure.responseStatus === undefined;
+
 // A slow venue uplink needs 11–18s per request; 10s cut every attempt short.
 // curl gets what the fetch left of the attempt budget, not a fresh timer.
 const RESULT_FETCH_TIMEOUT_MS = 25_000;
@@ -605,6 +611,12 @@ async function loop(): Promise<void> {
         continue;
       }
       logger.debug('Print-job poll failed:', err);
+
+      // Once per episode, and only when nothing answered: a 5xx is the
+      // backend, not this machine's network.
+      if (!pollFailures.active && isTransportFailure(err)) {
+        void logNetDiagnostics(`${getBackendBaseUrl()}/print-jobs/poll`);
+      }
       pollFailures.fail(err);
       await sleep(pollErrorBackoffMs());
     }
