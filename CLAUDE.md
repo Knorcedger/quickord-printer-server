@@ -6,7 +6,7 @@ Node.js/TypeScript Express server (port 7810) that bridges the Quickord restaura
 
 ### Backend channel
 
-The server talks to the backend over a **single HTTP long-poll pull channel** (`pullClient.ts`): it polls for its venue's pending print jobs, runs each through `printJob.ts`, and reports outcomes back over HTTP. The same channel carries liveness, control ops (check printers / scan network / restart / update), test prints, and version reporting. When the pull channel is down the backend returns `PS_OFFLINE_NO_FALLBACK` and nothing prints; only venues on the backend's `LAN_FALLBACK_VENUE_IDS` get `PS_OFFLINE`, where the frontend falls back to a direct LAN HTTP call to this server's `/print-*` endpoints.
+The server talks to the backend over a **single HTTP long-poll pull channel** (`pullClient.ts`): it polls for its venue's pending print jobs, runs each through `printJob.ts`, and reports outcomes back over HTTP. The same channel carries liveness, control ops (check printers / scan network / restart / update), test prints, and version reporting. When the pull channel is down the backend returns `PS_OFFLINE_NO_FALLBACK` and nothing prints; the LAN print fallback was removed for every venue (backend `LAN_FALLBACK_VENUE_IDS` is no longer read).
 
 ## Tech Stack
 
@@ -33,7 +33,8 @@ src/
 │   ├── common.ts               # Utilities: transliteration (tr), text formatting, images
 │   ├── modem.ts                # Serial modem for phone call routing
 │   ├── netDiagnostics.ts       # One-line network probe logged when a poll outage starts
-│   ├── network.ts              # Network scanner for printer discovery
+│   ├── network.ts              # Network scanner for printer discovery, ARP table reader
+│   ├── printerAddress.ts       # Finds a network printer by MAC after DHCP moves it
 │   ├── logger.ts               # File logging with rotation
 │   ├── translations.ts         # i18n (EN, EL)
 │   └── interfaces.ts           # TypeScript interfaces
@@ -134,6 +135,7 @@ To change service config (start mode, dependencies, failure actions) on already-
 - **Transliteration**: All printed text passes through `tr(text, settings.transliterate)` from `common.ts`. When enabled, converts Greek → Latin characters. Every `printer.println()` / `printer.print()` call with translatable text must use this wrapper.
 - **Settings are per-printer**: Each printer in the `settings.json` array has its own configuration (categories, character set, transliterate, etc.)
 - **Settings come from the backend**: the database is the source of truth. Each poll echoes `syncedHash`; when it differs, the poll answer carries the full desired settings, applied by `applyDesiredSettings` and cached in `settings.json`.
+- **Moved printers are found by MAC**: the backend stores each network printer's MAC and ships it in the settings. The PS reads it from the ARP table for every printer once per process after the first poll, for every printer without one each time new settings apply (a printer saved from a scan, or one whose IP was edited), and after a successful TCP print while the backend has none, and posts it to `/print-jobs/printer-mac` only when it differs. Scan results carry each printer's own MAC for display; the dashboard never saves it. When a print fails as `PRINTER_OFFLINE`, one /24 scan on port 9100 (shared per subnet, skipping printers mid-job) looks for that MAC at exactly one other IP that no configured printer uses; the job is retried there and the move is reported to the backend (`/print-jobs/printer-address`), which owns the IP. Until the new IP arrives in settings, jobs for the old IP are redirected locally for up to 10 minutes, only while the same printer is still configured there, and queue under the new IP. A MAC shared by several IPs (router, Wi-Fi extender) is never reported. The backend drops the MAC when someone edits the IP, and refuses a MAC another printer of the venue holds.
 - **Poll outages log a network probe**: when fetch and curl both fail a poll with no HTTP answer, `netDiagnostics.ts` logs one `network diagnostics` warn line per episode: local IPv4s, default gateway ping (Windows only), DNS for the backend host, TCP to each resolved backend address, and TCP to `1.1.1.1:443`. It runs off the poll loop and never delays a retry.
 - **LAN `/settings` is bootstrap-only**: `POST /settings` takes only `venueId` + `wsSecret` (`applyBootstrapIdentity`); printers/modems in the body are ignored. Another venue's push gets 403. `GET /settings` returns only `{ venueId, claimed, settingsHash, version }`.
 
