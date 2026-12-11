@@ -42,3 +42,13 @@ export function enqueuePrinterJob(
 export function hasPendingPrinterJob(key: string): boolean {
   return printerQueues.has(key);
 }
+
+// Awaitable variant: queues `task` and settles with its own outcome.
+export function runOnPrinterQueue<T>(
+  key: string,
+  task: () => Promise<T>
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    enqueuePrinterJob(key, () => task().then(resolve, reject));
+  });
+}

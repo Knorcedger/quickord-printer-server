@@ -23,7 +23,7 @@
 3. Print a self test page to find the printer IP address.
 4. If the printer IP adress is in the same subnet as the router (e.g. `192.168.1.x`) then the printer is connected to the network. If not we must connect to the printer through the printer's wifi/ethernet network and change the IP settings to match the router's.
 5. Connect to the printer through the browser by typing the printer IP address in the address bar.
-6. Change the IP address to a static IP address that is in the same subnet as the router.
+6. Change the IP address to a static IP address that is in the same subnet as the router, or reserve the printer's address in the router's DHCP settings. If a printer still gets a new IP from DHCP, the printer server finds it again by its MAC address once it has printed there at least once, and updates the IP in Quickord on its own.
 7. Follow the steps in [software](#network-ethernetwifi-printer) to configure the printer to work with quickord.
 
 ---

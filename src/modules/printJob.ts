@@ -14,9 +14,20 @@ import {
 } from 'node-thermal-printer';
 import { isUSBPrinterOnline } from './usbPrinter';
 import logger from './logger';
-import { enqueuePrinterJob } from './printerQueue';
+import {
+  confirmPrinterMove,
+  findMovedPrinter,
+  isMoveCurrent,
+  learnPrinterMac,
+  noteMoveRetryFailed,
+  resolvePrinterIp,
+} from './printerAddress';
+import { enqueuePrinterJob, runOnPrinterQueue } from './printerQueue';
 
 const SOCKET_TIMEOUT = 5000;
+
+// The printer a search ran for is no longer the one configured at that IP.
+class StaleMoveError extends Error {}
 
 // Collapse the various ways an unreachable printer fails into a single stable
 // code the frontend can translate. EHOSTDOWN/EHOSTUNREACH/ENETUNREACH (host or
@@ -161,9 +172,10 @@ export function executePrintJob(
 
   const buffer = Buffer.from(data, 'base64');
 
-  // Key the queue by the physical target (ip for TCP, device path for local);
-  // printerQueueKey in printer.ts must match so checkPrinters sees the job.
-  const queueKey = printerIp || printerPort!;
+  // Key the queue by the physical target (ip for TCP, device path for local),
+  // after any redirect to a moved printer's new IP; printerQueueKey in
+  // printer.ts must match so checkPrinters sees the job.
+  const queueKey = (printerIp && resolvePrinterIp(printerIp)) || printerPort!;
   const queuedAt = Date.now();
   enqueuePrinterJob(queueKey, async () => {
     logger.debug(
@@ -171,15 +183,28 @@ export function executePrintJob(
     );
     let target: string;
     let dispatch: Promise<unknown>;
+    // A printer the backend still has at an old IP may have been found moved
+    // while this job waited (printerAddress.ts).
+    const ip = printerIp ? resolvePrinterIp(printerIp) : undefined;
+    const parsed = printerPort ? parseInt(printerPort, 10) : NaN;
+    const port = Number.isFinite(parsed) ? parsed : 9100;
+    // Another IP than this queue's has its own queue: send through it, so two
+    // jobs never hold connections to one printer at once.
+    // `stillValid` runs at the head of that queue, right before any bytes go.
+    const sendTo = (targetIp: string, stillValid?: () => boolean) => {
+      const send = async () => {
+        if (stillValid && !stillValid()) throw new StaleMoveError();
+        await sendToPrinter(targetIp, port, buffer);
+      };
+      return targetIp === queueKey ? send() : runOnPrinterQueue(targetIp, send);
+    };
 
-    if (printerIp) {
-      const parsed = printerPort ? parseInt(printerPort, 10) : NaN;
-      const port = Number.isFinite(parsed) ? parsed : 9100;
-      target = `${printerIp}:${port}`;
+    if (ip) {
+      target = `${ip}:${port}`;
       logger.info(
         `Received print job ${jobId} for ${target} (${buffer.length} bytes)`
       );
-      dispatch = sendToPrinter(printerIp, port, buffer);
+      dispatch = sendTo(ip);
     } else {
       target = printerPort!;
       logger.info(
@@ -192,6 +217,8 @@ export function executePrintJob(
       await dispatch;
       logger.info(`Print job ${jobId} sent successfully to ${target}`);
       reportResult(jobId, 'success');
+
+      if (ip) void learnPrinterMac(ip);
     } catch (err: any) {
       logger.error(`Print job ${jobId} failed for ${target}:`, err);
       // Surface a STABLE code, never the raw socket message. A printer that's
@@ -200,7 +227,39 @@ export function executePrintJob(
       // stale ARP entry is flushed), but to the user it's the same condition:
       // the printer is unreachable. The frontend maps PRINTER_OFFLINE to one
       // translated toast.
-      reportResult(jobId, 'failed', classifyPrinterError(err));
+      const code = classifyPrinterError(err);
+
+      // DHCP may have given the printer a new IP: look for its MAC and retry
+      // there once before giving up.
+      const move =
+        ip && code === 'PRINTER_OFFLINE' ? await findMovedPrinter(ip) : null;
+
+      if (ip && move) {
+        const { newIp } = move;
+
+        try {
+          await sendTo(newIp, () => isMoveCurrent(ip, move));
+          logger.info(
+            `Print job ${jobId} sent successfully to ${newIp}:${port} (printer moved from ${ip})`
+          );
+          reportResult(jobId, 'success');
+          void confirmPrinterMove(ip, move);
+          return;
+        } catch (retryErr) {
+          if (retryErr instanceof StaleMoveError) {
+            logger.warn(
+              `Print job ${jobId} not retried at ${newIp}: the printer at ${ip} changed while it was searched for`
+            );
+          } else {
+            noteMoveRetryFailed(ip);
+            logger.error(
+              `Print job ${jobId} retry at ${newIp}:${port} failed:`,
+              retryErr
+            );
+          }
+        }
+      }
+      reportResult(jobId, 'failed', code);
     }
   });
 }

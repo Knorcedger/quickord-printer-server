@@ -33,7 +33,9 @@ src/
 │   ├── backendUrl.ts           # Derives the backend HTTP base from QUICKORD_API_URL
 │   ├── settings.ts             # Zod schemas, settings load/save to settings.json
 │   ├── modem.ts                # Serial modem for phone call routing
-│   ├── network.ts              # Network scanner for printer discovery
+│   ├── netDiagnostics.ts       # One-line network probe logged when a poll outage starts
+│   ├── network.ts              # Network scanner for printer discovery, ARP table reader
+│   ├── printerAddress.ts       # Finds a network printer by MAC after DHCP moves it
 │   └── logger.ts               # File logging with rotation
 ├── resolvers/
 │   └── settings.ts             # POST /settings bootstrap handler
@@ -129,6 +131,8 @@ To change service config (start mode, dependencies, failure actions) on already-
 
 - **Settings are per-printer**: Each printer in the `settings.json` array has its own configuration. The schema still parses the formatting fields (categories, documents, `textOptions`, `transliterate`, `characterSet`…) because the backend sends them, but the PS reads only the addresses and the modems.
 - **Settings come from the backend**: the database is the source of truth. Each poll echoes `syncedHash`; when it differs, the poll answer carries the full desired settings, applied by `applyDesiredSettings` and cached in `settings.json`.
+- **Moved printers are found by MAC**: the backend stores each network printer's MAC and ships it in the settings. The PS reads it from the ARP table for every printer once per process after the first poll, for every printer without one each time new settings apply (a printer saved from a scan, or one whose IP was edited), and after a successful TCP print while the backend has none, and posts it to `/print-jobs/printer-mac` only when it differs. Scan results carry each printer's own MAC for display; the dashboard never saves it. When a print fails as `PRINTER_OFFLINE`, one /24 scan on port 9100 (shared per subnet, skipping printers mid-job) looks for that MAC at exactly one other IP that no configured printer uses; the job is retried there and the move is reported to the backend (`/print-jobs/printer-address`), which owns the IP. Until the new IP arrives in settings, jobs for the old IP are redirected locally for up to 10 minutes, only while the same printer is still configured there, and queue under the new IP. A MAC shared by several IPs (router, Wi-Fi extender) is never reported. The backend drops the MAC when someone edits the IP, and refuses a MAC another printer of the venue holds.
+- **Poll outages log a network probe**: when fetch and curl both fail a poll with no HTTP answer, `netDiagnostics.ts` logs one `network diagnostics` warn line per episode: local IPv4s, default gateway ping (Windows only), DNS for the backend host, TCP to each resolved backend address, and TCP to `1.1.1.1:443`. It runs off the poll loop and never delays a retry.
 - **LAN `/settings` is bootstrap-only**: `POST /settings` takes only `venueId` + `wsSecret` (`applyBootstrapIdentity`); printers/modems in the body are ignored. Another venue's push gets 403. `GET /settings` returns only `{ venueId, claimed, settingsHash, version }`.
 
 ## Related Repos

@@ -26,9 +26,17 @@ import {
   tryFetchWithFallback,
   withTempJsonPayload,
 } from './http';
+import { logNetDiagnostics } from './netDiagnostics';
 import scanNetworkForConnections from './network';
 import { setVerboseUntil } from './logShipper';
 import { checkPrinters } from './printer';
+import {
+  checkMissingPrinterMacs,
+  checkPrinterMacsOnStartup,
+  setPrinterAddressReporter,
+  setPrinterMacReporter,
+  withPrinterMacs,
+} from './printerAddress';
 import { executePrintJob } from './printJob';
 import {
   getPrinterVersion,
@@ -48,6 +56,11 @@ import logger from './logger';
 // genuinely hangs is cut by Heroku's 30s router timeout into an HTTP 503, which
 // arrives as a status error rather than an abort.
 const POLL_TIMEOUT_MS = 45_000;
+
+// fetch and curl both failed without any HTTP answer.
+const isTransportFailure = (err: any): boolean =>
+  !!err?.fetchFailure && err.fetchFailure.responseStatus === undefined;
+
 // A slow venue uplink needs 11–18s per request; 10s cut every attempt short.
 // curl gets what the fetch left of the attempt budget, not a fresh timer.
 const RESULT_FETCH_TIMEOUT_MS = 25_000;
@@ -414,6 +427,7 @@ async function pollOnce(): Promise<boolean> {
       );
     } else {
       settingsApplyFailures.succeed();
+      void checkMissingPrinterMacs();
     }
   }
 
@@ -460,7 +474,7 @@ function dispatchJob(job: {
           job.jobId,
           'success',
           undefined,
-          await scanNetworkForConnections()
+          await withPrinterMacs(await scanNetworkForConnections())
         )
       );
       return;
@@ -563,6 +577,8 @@ async function loop(): Promise<void> {
     try {
       const polledAt = Date.now();
       const delivered = await pollOnce();
+      // Settings are in sync now; no-op after the first time.
+      void checkPrinterMacsOnStartup();
       authFailureLogged = false;
       pollFailures.succeed();
 
@@ -593,6 +609,12 @@ async function loop(): Promise<void> {
         continue;
       }
       logger.debug('Print-job poll failed:', err);
+
+      // Once per episode, and only when nothing answered: a 5xx is the
+      // backend, not this machine's network.
+      if (!pollFailures.active && isTransportFailure(err)) {
+        void logNetDiagnostics(`${getBackendBaseUrl()}/print-jobs/poll`);
+      }
       pollFailures.fail(err);
       await sleep(pollErrorBackoffMs());
     }
@@ -607,6 +629,40 @@ function startLoop(): void {
     if (running) startLoop();
   });
 }
+
+// A printer found at a new IP (printerAddress.ts) is moved in the backend,
+// which owns the IP. Resolves whether the backend took the move.
+setPrinterAddressReporter(async (move) => {
+  const data = await postJson(
+    '/print-jobs/printer-address',
+    { ...move, secret: getWsSecret(), venueId: getVenueId() },
+    { timeoutMs: 15_000 }
+  );
+
+  if (data?.ok !== true) {
+    throw new Error(
+      typeof data?.error === 'string' ? data.error : 'not acknowledged'
+    );
+  }
+  return data.updated === true;
+});
+
+// A MAC read at a printer's IP goes to the backend, which ships it back in the
+// settings. Resolves whether the backend stored it.
+setPrinterMacReporter(async (report) => {
+  const data = await postJson(
+    '/print-jobs/printer-mac',
+    { ...report, secret: getWsSecret(), venueId: getVenueId() },
+    { timeoutMs: 15_000 }
+  );
+
+  if (data?.ok !== true) {
+    throw new Error(
+      typeof data?.error === 'string' ? data.error : 'not acknowledged'
+    );
+  }
+  return data.updated === true;
+});
 
 // Start the pull loop. Idempotent — a second call while already running no-ops.
 // Also resumes after pausePullClient(); a loop still finishing its held poll

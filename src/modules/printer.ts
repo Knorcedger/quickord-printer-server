@@ -4,6 +4,7 @@ import {
 } from 'node-thermal-printer';
 import nconf from 'nconf';
 import logger from './logger';
+import { resolvePrinterIp } from './printerAddress';
 import { hasPendingPrinterJob } from './printerQueue';
 import { IPrinterSettings, ISettings } from './settings';
 import { isUSBPrinterOnline } from './usbPrinter';
@@ -190,10 +191,10 @@ export const startPrinterKeepalive = () => {
   logger.info(`Printer keep-alive started (every ${intervalMs}ms)`);
 };
 
-// Same key printJob.ts uses (ip, else device path), so a status probe can see
-// a pull job in progress on the same printer.
+// Same key printJob.ts uses (resolved ip, else device path), so a status
+// probe can see a pull job in progress on the same printer.
 const printerQueueKey = (settings?: Pick<IPrinterSettings, 'ip' | 'port'>) =>
-  settings?.ip || settings?.port || '';
+  (settings?.ip && resolvePrinterIp(settings.ip)) || settings?.port || '';
 
 export const setupPrinters = async (settings: ISettings) => {
   printers.length = 0;

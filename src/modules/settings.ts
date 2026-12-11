@@ -130,6 +130,14 @@ export const PrinterSettings = z.object({
     })
     .optional()
     .default(false),
+  printOrderLogo: z
+    .boolean({
+      description:
+        'Whether to print the venue logo on order tickets. The backend renders the ticket; independent of printVenueLogo.',
+      invalid_type_error: 'printOrderLogo must be a boolean.',
+    })
+    .optional()
+    .default(false),
   vatAnalysis: z
     .boolean({
       description: 'Whether to print the VAT analysis on the receipt.',
@@ -232,6 +240,8 @@ export const PrinterSettings = z.object({
     })
     .optional()
     .default(''),
+  // The MAC the backend has for the printer at ip (printerAddress.ts).
+  mac: z.string().optional(),
   name: z
     .string({
       invalid_type_error: 'printer name must be a string.',
