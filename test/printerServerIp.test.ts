@@ -336,9 +336,7 @@ describe('startPrinterServerIpRegistration rejected configuration', () => {
 
     expect(tryFetch).toHaveBeenCalledTimes(2);
     // The re-check is quiet: the full dump is already in the log.
-    expect((tryFetch.mock.calls[1]?.[0] as any).suppressFailureLogs).toBe(
-      true
-    );
+    expect((tryFetch.mock.calls[1]?.[0] as any).suppressFailureLogs).toBe(true);
     expect(registrationErrors(logger)).toHaveLength(1);
     expect(logger.warn).toHaveBeenCalledWith(
       'Printer server IP registration still rejected: updatePrinterServerIp.packageNotActive'
