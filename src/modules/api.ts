@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import nconf from 'nconf';
 import os from 'os';
 
@@ -163,6 +164,39 @@ export const apiCall = async (
   return result.data;
 };
 
+// quickord-be updatePrinterServerIp errors that resending the same venueId,
+// secret and IP can never fix. Matched exactly; anything else is retried.
+const REGISTRATION_REJECTIONS: Record<string, string> = {
+  forbidden:
+    'the backend refused this server (wsSecret does not match the venue) — re-pair it',
+  'updatePrinterServerIp.invalidIp': 'the backend refused this LAN address',
+  'updatePrinterServerIp.packageNotActive':
+    'the venue does not have the printer-server package active',
+  'updatePrinterServerIp.venueNotFound':
+    'the backend has no such venue — check the venueId and that QUICKORD_API_URL is the right environment',
+};
+
+export class RegistrationRejectedError extends Error {
+  readonly code: string;
+
+  constructor(code: string) {
+    super(
+      `updatePrinterServerIp rejected: ${code} (${REGISTRATION_REJECTIONS[code]})`
+    );
+    this.name = 'RegistrationRejectedError';
+    this.code = code;
+  }
+}
+
+const rejectionCode = (errors: unknown): null | string => {
+  if (!Array.isArray(errors)) return null;
+  const codes: string[] = errors.map((e) => String(e?.message));
+  const [first] = codes;
+  const known = codes.every((c) => Object.hasOwn(REGISTRATION_REJECTIONS, c));
+
+  return first && known ? first : null;
+};
+
 // One attempt. True on a confirmed 'ok'; anything else throws, so the retry
 // loop below owns all the logging for a run of failed attempts.
 export const registerPrinterServerIp = async (
@@ -197,6 +231,10 @@ export const registerPrinterServerIp = async (
     res = await apiCall(mutation(false), { suppressFailureLogs: opts.quiet });
   }
 
+  const rejected = rejectionCode(res?.errors);
+
+  if (rejected) throw new RegistrationRejectedError(rejected);
+
   if (res?.errors) {
     throw new Error(
       `updatePrinterServerIp returned errors: ${JSON.stringify(res.errors)}`
@@ -230,6 +268,23 @@ const VIRTUAL_IP_GRACE_MS = 5 * 60 * 1000;
 // the FE silently lost its direct-LAN path. Reading the address is local and
 // free — only an actual change costs a call.
 const IP_WATCH_MS = 5 * 60 * 1000;
+// A rejected configuration is not resent until it changes; this re-check only
+// catches a fix made on the backend side (venue created, package activated).
+const IP_REGISTRATION_REJECTED_RECHECK_MS = 6 * 60 * 60 * 1000;
+
+// Everything a rejection depends on. Hashed so the secret is never kept around
+// in a form that could end up in a log.
+const registrationConfigKey = (venueId: string, ip: string): string =>
+  createHash('sha256')
+    .update(
+      JSON.stringify([
+        nconf.get('QUICKORD_API_URL'),
+        venueId,
+        getWsSecret(),
+        ip,
+      ])
+    )
+    .digest('hex');
 
 let ipRegistrationVenueId: null | string = null;
 
@@ -251,8 +306,12 @@ export const startPrinterServerIpRegistration = (venueId: string): void => {
     let registeredIp: null | string = null;
     // A virtual address is only ever acceptable as the first one published.
     let registeredVirtual = false;
+    // The configuration the backend last rejected outright, and when.
+    let rejectedKey: null | string = null;
+    let rejectedAt = 0;
 
     while (ipRegistrationVenueId === venueId) {
+      let paused = false;
       const physicalIp = getLocalIP();
       // The grace window covers a boot with nothing real up yet; it must not
       // outlive the first registration, or a physical NIC that drops later gets
@@ -273,29 +332,56 @@ export const startPrinterServerIpRegistration = (venueId: string): void => {
         }
       } else if (ip !== registeredIp) {
         waitingLogged = false;
+        const key = registrationConfigKey(venueId, ip);
+        paused =
+          key === rejectedKey &&
+          Date.now() - rejectedAt < IP_REGISTRATION_REJECTED_RECHECK_MS;
 
-        if (registeredIp) {
-          logger.info(
-            `LAN IP changed ${registeredIp} -> ${ip}, re-registering`
-          );
-        }
-        try {
-          // quiet from the second attempt on: the first failure's full dump is
-          // already in the log and the episode carries the rest.
-          if (
-            await registerPrinterServerIp(venueId, {
-              ip,
-              quiet: episode.active,
-            })
-          ) {
-            episode.succeed();
-            registeredIp = ip;
-            registeredVirtual = ip !== physicalIp;
-          } else {
-            episode.fail(new Error('no LAN IPv4 to register'));
+        // The same configuration the backend already refused waits for a change.
+        if (!paused) {
+          if (registeredIp) {
+            logger.info(
+              `LAN IP changed ${registeredIp} -> ${ip}, re-registering`
+            );
           }
-        } catch (err) {
-          episode.fail(err);
+          try {
+            // quiet from the second attempt on: the first failure's full dump
+            // is already in the log and the episode carries the rest.
+            if (
+              await registerPrinterServerIp(venueId, {
+                ip,
+                quiet: episode.active || key === rejectedKey,
+              })
+            ) {
+              episode.succeed();
+              registeredIp = ip;
+              registeredVirtual = ip !== physicalIp;
+              rejectedKey = null;
+            } else {
+              episode.fail(new Error('no LAN IPv4 to register'));
+            }
+          } catch (err) {
+            if (err instanceof RegistrationRejectedError) {
+              // Not an outage: drop the streak so a corrected configuration
+              // starts again at the fast retry pace.
+              episode.reset();
+
+              if (key !== rejectedKey) {
+                logger.error(
+                  `Printer server IP registration for venue ${venueId} at ${ip} rejected by the backend: ${err.message}. Not retrying until the venueId, wsSecret or LAN IP changes (re-checking every ${IP_REGISTRATION_REJECTED_RECHECK_MS / 3_600_000}h). This does not fix the installation's pairing.`
+                );
+              } else {
+                logger.warn(
+                  `Printer server IP registration still rejected: ${err.code}`
+                );
+              }
+              rejectedKey = key;
+              rejectedAt = Date.now();
+              paused = true;
+            } else {
+              episode.fail(err);
+            }
+          }
         }
       }
 
@@ -303,7 +389,7 @@ export const startPrinterServerIpRegistration = (venueId: string): void => {
       await sleep(
         settled
           ? IP_WATCH_MS
-          : episode.failureCount >= IP_REGISTRATION_FAST_ATTEMPTS
+          : paused || episode.failureCount >= IP_REGISTRATION_FAST_ATTEMPTS
             ? IP_REGISTRATION_SLOW_RETRY_MS
             : IP_REGISTRATION_RETRY_MS
       );
