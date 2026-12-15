@@ -46,13 +46,11 @@ cp  uninstall_printer_service.bat ./builds/builds/ || { echo "Failed to copy uni
 cp  install_printer_service.bat ./builds/builds/ || { echo "Failed to copy uninstall_printer_service.bat"; exit 1; }
 cp  force_autoupdate.bat ./builds/builds/ || { echo "Failed to copy force_autoupdate.bat"; exit 1; }
 
-# Create the zip archive
-(cd builds && zip -r ../builds/quickord-cashier-server.zip .) || { echo "Failed to create zip archive"; exit 1; }
-
 # The venue installs this zip by running the printerServer.exe *inside it* as
 # the updater, so a zip missing a piece cannot install itself and cannot roll
 # back either - it dies in require() and leaves the venue with a stopped
 # service. The cp -r above are unchecked; this is where that gets caught.
+# Checked on disk, not with unzip: Git Bash on the runner no longer ships it.
 for entry in \
   builds/printerServer.exe \
   builds/printerServerService.exe \
@@ -66,9 +64,12 @@ for entry in \
   node_modules/ms/package.json \
   node_modules/node-gyp-build/package.json
 do
-  unzip -l ./builds/quickord-cashier-server.zip "$entry" > /dev/null 2>&1 \
-    || { echo "Release zip is missing $entry - refusing to ship it"; exit 1; }
+  [ -s "./builds/$entry" ] \
+    || { echo "Release is missing $entry - refusing to ship it"; exit 1; }
 done
+echo "Release files verified"
 
-echo "Release zip verified"
+# Create the zip archive
+(cd builds && zip -r ../builds/quickord-cashier-server.zip .) || { echo "Failed to create zip archive"; exit 1; }
+
 echo "Build successful"
