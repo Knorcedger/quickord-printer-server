@@ -1,281 +1,18 @@
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
-import { CharacterSet } from 'node-thermal-printer';
 import { z } from 'zod';
 
 import logger from './logger';
 
-const CharacterSetEnum = z.nativeEnum(CharacterSet, {
-  description: 'The character set to use for the printer.',
-  invalid_type_error: 'characterSet must be a valid CharacterSet.',
-  required_error: 'characterSet is required.',
-});
-
-export const PrinterTextOptions = z.enum(
-  [
-    'BOLD_PRODUCTS',
-    'BOLD_ORDER_NUMBER',
-    'BOLD_ORDER_TYPE',
-    'BOLD_COMMENTS',
-    'BOLD_CATEGORIES',
-    'BOLD_PRICES',
-  ],
-  {
-    description: 'The text options to use for the printer.',
-    invalid_type_error: 'textOptions must be a valid PrinterTextOptions.',
-    required_error: 'textOptions is required.',
-  }
-);
-
-// 0 normal, 1 double width, 2 double both axes, 3 triple both axes. Level 1 is
-// what the legacy BOLD_* flags have always printed. Left absent rather than
-// defaulted: a stored 0 beats a legacy BOLD_* flag on the backend's resolver.
-// An unset element arrives as null (the FE selects all six GraphQL fields), and
-// rejecting it would 400 the whole venue payload, printers and modems included.
-const textSizeLevel = z.preprocess(
-  (value) => value ?? undefined,
-  z
-    .number({ invalid_type_error: 'text size level must be a number.' })
-    .int()
-    .min(0)
-    .max(3)
-    .optional()
-);
-
-export const PrinterTextSizes = z.object({
-  categories: textSizeLevel,
-  comments: textSizeLevel,
-  orderNumber: textSizeLevel,
-  orderType: textSizeLevel,
-  prices: textSizeLevel,
-  products: textSizeLevel,
-});
-
+// Only what it takes to reach a printer. The backend renders every print and
+// also sends the formatting fields, which the parse drops.
 export const PrinterSettings = z.object({
-  id: z
-    .string({
-      invalid_type_error: 'id must be a string.',
-    })
-    .optional(),
-  categoriesToPrint: z
-    .array(z.string(), {
-      description: 'The product categories to print on the receipt.',
-      invalid_type_error: 'categoriesToPrint must be an array of strings.',
-      required_error: 'categoriesToPrint is required.',
-    })
-    .optional()
-    .default([]),
-  // logoUtils: logoUtilsSchema.optional().nullable(),
-  poweredByQuickord: z
-    .boolean({
-      description:
-        'Whether to print the "Powered by Quickord" message on the receipt.',
-      invalid_type_error: 'poweredByQuickord must be a boolean.',
-      required_error: 'poweredByQuickord is required.',
-    })
-    .optional()
-    .default(true),
-  startOrder: z
-    .boolean({
-      description: 'Whether to print the start order on the receipt.',
-      invalid_type_error: 'startOrder must be a boolean.',
-      required_error: 'startOrder is required.',
-    })
-    .optional()
-    .default(true),
-  printVenueLogo: z
-    .boolean({
-      description:
-        'Whether to print the venue logo above the issuer details. Ignored when issuerText is set, since that replaces the whole header.',
-      invalid_type_error: 'printVenueLogo must be a boolean.',
-    })
-    .optional()
-    .default(false),
-  receiptFooterText: z
-    .string({
-      description:
-        'Free text printed at the very bottom of AADE documents. Never printed on orders. Empty prints nothing.',
-      invalid_type_error: 'receiptFooterText must be a string.',
-    })
-    .optional(),
-  groupByCategory: z
-    .boolean({
-      description:
-        'Whether to group products by their menu category on kitchen receipts.',
-      invalid_type_error: 'groupByCategory must be a boolean.',
-    })
-    .optional()
-    .default(false),
-  buzzerEnabled: z
-    .boolean({
-      description:
-        'Whether to sound the printer buzzer (ESC B) before every print. Printers without a buzzer ignore it.',
-      invalid_type_error: 'buzzerEnabled must be a boolean.',
-    })
-    .optional()
-    .default(false),
-  hideOptionTitles: z
-    .boolean({
-      description:
-        'Whether to print only the chosen values of a customization, without its title. Only applies when optionDetails is on.',
-      invalid_type_error: 'hideOptionTitles must be a boolean.',
-    })
-    .optional()
-    .default(false),
-  optionSpacing: z
-    .boolean({
-      description:
-        'Whether to feed a small gap before each customization on order tickets. Only applies when optionDetails is on.',
-      invalid_type_error: 'optionSpacing must be a boolean.',
-    })
-    .optional()
-    .default(false),
-  printOrderLogo: z
-    .boolean({
-      description:
-        'Whether to print the venue logo on order tickets. The backend renders the ticket; independent of printVenueLogo.',
-      invalid_type_error: 'printOrderLogo must be a boolean.',
-    })
-    .optional()
-    .default(false),
-  vatAnalysis: z
-    .boolean({
-      description: 'Whether to print the VAT analysis on the receipt.',
-      invalid_type_error: 'vatAnalysis must be a boolean.',
-      required_error: 'vatAnalysis is required.',
-    })
-    .optional()
-    .default(true),
-  priceOnOrder: z
-    .boolean({
-      description: 'Whether to print the price on the order.',
-      invalid_type_error: 'priceOnOrder must be a boolean.',
-      required_error: 'priceOnOrder is required.',
-    })
-    .optional(),
-  documentsToPrint: z
-    .array(z.string(), {
-      description: 'The documents to print on the receipt.',
-      invalid_type_error: 'documentsToPrint must be an array of strings.',
-      required_error: 'documentsToPrint is required.',
-    })
-    .optional()
-    .default(['ORDER', 'ALP', 'ORDERFORM', 'PAYMENT-SLIP', 'TEXT']),
-  optionDetails: z
-    .boolean({
-      description: 'Whether to print per-product option/customization details.',
-      invalid_type_error: 'optionDetails must be a boolean.',
-    })
-    .optional(),
-  printerType: z
-    .enum(['KIOSK', 'DESKTOP'], {
-      description: 'The type of the printer.',
-      invalid_type_error: 'printerType must be a valid PrinterType.',
-      required_error: 'printerType is required.',
-    })
-    .optional()
-    .default('DESKTOP'),
-  orderMethodsToPrint: z
-    .array(z.string(), {
-      description: 'The order methods to print on the receipt.',
-      invalid_type_error: 'orderMethodsToPrint must be an array of strings.',
-      required_error: 'orderMethodsToPrint is required.',
-    })
-    .optional()
-    .default([
-      'DELIVERY',
-      'DINE_IN',
-      'TAKE_AWAY_INSIDE',
-      'TAKE_AWAY_PACKAGE',
-      'EFOOD',
-      'KIOSK',
-      'KIOSK_INSIDE',
-      'KIOSK_PACKAGE',
-      'WOLT',
-      'FAGI',
-      'BOX',
-      'SELF_SERVICE_DINE_IN',
-    ]),
-  categoriesToNotPrint: z
-    .array(z.string(), {
-      description: 'The product categories to not print on the receipt.',
-      invalid_type_error: 'categoriesToNotPrint must be an array of strings.',
-    })
-    .optional(),
-  characterSet: CharacterSetEnum,
-  codePage: z
-    .number({
-      invalid_type_error: 'codePage must be a number.',
-    })
-    .optional()
-    .default(17),
-  copies: z
-    .number({
-      invalid_type_error: 'copies must be a number.',
-      required_error: 'copies is required.',
-    })
-    .int({
-      message: 'copies must be an integer.',
-    })
-    .default(1),
-  documentCopies: z
-    .array(
-      z.object({
-        copies: z.number().int().min(1).max(10).default(1),
-        document: z.string(),
-      }),
-      {
-        description:
-          'Number of copies to print per document type. A missing entry means 1.',
-        invalid_type_error: 'documentCopies must be an array.',
-      }
-    )
-    .optional()
-    .default([]),
-  ip: z
-    .string({
-      description: 'The IP address of the printer.',
-      invalid_type_error: 'ip must be a valid IPv4 address.',
-      required_error: 'ip is required.',
-    })
-    .optional()
-    .default(''),
+  id: z.string().optional(),
+  ip: z.string().optional().default(''),
   // The MAC the backend has for the printer at ip (printerAddress.ts).
   mac: z.string().optional(),
-  name: z
-    .string({
-      invalid_type_error: 'printer name must be a string.',
-      required_error: 'printer name is required.',
-    })
-    .optional()
-    .default(''),
-  // Vestigial: nothing here reads it, and the frontend only uses it as a
-  // display fallback behind `name`. Optional because a printer saved without
-  // one must not make the whole desired payload fail to parse.
-  networkName: z
-    .string({
-      invalid_type_error: 'printer networkName must be a string.',
-    })
-    .optional()
-    .default(''),
-  port: z
-    .string({
-      invalid_type_error: 'printer port must be a string.',
-    })
-    .optional()
-    .default(''),
-  textOptions: z
-    .array(PrinterTextOptions, {
-      description: 'The text options to use for the printer.',
-      invalid_type_error: 'textOptions must be an array of PrinterTextOptions.',
-      required_error: 'textOptions is required.',
-    })
-    .optional()
-    .default([]),
-  // Per-element size levels (0-3), round-tripped so the BE stays the single
-  // writer. Kept apart from textOptions, whose closed enum would 400 new values.
-  textSizes: PrinterTextSizes.optional(),
-  transliterate: z.boolean().default(false),
+  name: z.string().optional().default(''),
+  port: z.string().optional().default(''),
 });
 
 export type IPrinterSettings = z.infer<typeof PrinterSettings>;
@@ -354,7 +91,7 @@ export const loadSettings = async () => {
     }
     settings = parsed;
 
-    // Partial syncs merge onto settings.printers; without it each one throws.
+    // Every reader iterates settings.printers; without it each one throws.
     // Done before the fingerprint check so the backend re-delivers in full.
     if (!Array.isArray(settings.printers)) {
       logger.warn('settings.json has no printers array; starting with none');
@@ -374,14 +111,6 @@ export const loadSettings = async () => {
     }
 
     logger.info('Settings loaded:', stripSecrets(settings));
-
-    settings.printers = settings.printers?.map((printer) => {
-      return {
-        ...printer,
-        characterSet:
-          CharacterSet[printer.characterSet] || CharacterSet.WPC1253_GREEK,
-      };
-    });
   } catch (error) {
     logger.error('Error reading settings file:', error);
   }

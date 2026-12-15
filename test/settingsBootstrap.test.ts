@@ -52,9 +52,7 @@ const readSettingsFile = () =>
 
 const pulled = {
   modems: [],
-  printers: [
-    { characterSet: 'WPC1253_GREEK', networkName: 'kitchen', port: 'COM5' },
-  ],
+  printers: [{ name: 'kitchen', port: 'COM5' }],
   venueId: 'venue-1',
 };
 
@@ -108,19 +106,17 @@ describe('LAN bootstrap identity', () => {
   });
 
   it('ignores printers and modems from an old FE full-state push', async () => {
-    await applyDesiredSettings(pulled, { hash: 'h1', source: 'pull' });
+    await applyDesiredSettings(pulled, { hash: 'h1' });
     vi.clearAllMocks();
 
     await applyBootstrapIdentity({
       modems: [{ modemId: 'm1', port: 'COM9' }],
-      printers: [{ networkName: 'bar', port: 'COM7' }],
+      printers: [{ name: 'bar', port: 'COM7' }],
       venueId: 'venue-1',
       wsSecret: 's1',
     } as never);
 
-    expect(getSettings().printers.map((p) => p.networkName)).toEqual([
-      'kitchen',
-    ]);
+    expect(getSettings().printers.map((p) => p.name)).toEqual(['kitchen']);
     expect(getSettings().modems).toEqual([]);
     expect(getSettings().wsSecret).toBe('s1');
     // Identity only: the pulled settings stay acknowledged, nothing is rebuilt.

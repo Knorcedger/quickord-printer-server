@@ -407,12 +407,10 @@ async function pollOnce(): Promise<boolean> {
     let thrown: unknown;
     try {
       await applyDesiredSettings(data.settings, {
-        authoritative: true,
         hash: data.settingsHash,
         // Already inside a failing episode: its own logs would repeat the same
         // write error on every retry, forever. The summary line carries it.
         quiet: settingsApplyFailures.active,
-        source: 'pull channel',
       });
     } catch (err) {
       thrown = err;
