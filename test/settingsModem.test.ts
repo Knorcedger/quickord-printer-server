@@ -56,7 +56,7 @@ const post = async (body: Record<string, unknown>) => {
 
 // Modems reach the PS only over the pull channel; the LAN POST is identity-only.
 const pull = (body: Record<string, unknown>) =>
-  applyDesiredSettings(body, { authoritative: true, source: 'pull channel' });
+  applyDesiredSettings(body, { hash: 'h1' });
 
 const readSettingsFile = () =>
   JSON.parse(fs.readFileSync(path.join(tmpDir, 'settings.json'), 'utf8'));

@@ -211,7 +211,6 @@ export const setupPrinters = async (settings: ISettings) => {
     }
 
     const config: ConstructorParameters<typeof ThermalPrinter>[0] = {
-      characterSet: printerSettings.characterSet,
       interface: interfaceString || '',
       options: { timeout: PRINTER_CONNECT_TIMEOUT_MS },
       type: PrinterTypes.EPSON,

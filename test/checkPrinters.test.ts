@@ -32,8 +32,6 @@ describe('checkPrinters', () => {
     await setupPrinters({
       printers: [
         {
-          characterSet: 'PC737_GREEK',
-          documentsToPrint: ['TEXT'],
           id: 'p1',
           ip: '10.0.0.1',
           name: 'p1',

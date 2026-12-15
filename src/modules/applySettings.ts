@@ -1,8 +1,7 @@
 /**
- * Applying a settings payload — from the backend's pull channel or from a LAN
- * POST /settings — is one operation with one set of rules. Lives here rather
- * than in settings.ts because it drives printers and modems, and those import
- * settings.ts.
+ * Applying settings: the venue identity from a LAN POST /settings, everything
+ * else from the backend's pull channel. Lives here rather than in settings.ts
+ * because it drives printers and modems, and those import settings.ts.
  */
 import logger from './logger';
 import { syncModems } from './modem';
@@ -11,8 +10,6 @@ import {
   getModems,
   getSettings,
   IModemSettings,
-  IPrinterSettings,
-  ISettings,
   saveSettings,
   Settings,
   settingsFingerprint,
@@ -108,84 +105,44 @@ export const applyBootstrapIdentity = async (incoming: {
 };
 
 /**
- * Merge a settings payload into what is on disk and put it into effect.
- * `hash` is the backend's, stored verbatim for the next poll to echo; without
- * one (a LAN push) the stored hash is dropped so the backend re-delivers —
- * unless the push changes nothing, which leaves the venue in sync as it was.
- * `authoritative` marks a payload that carries the venue's whole desired state
- * (the pull channel), where an absent field is a reset rather than an omission.
- * `quiet` silences this apply's own logs: the caller is retrying a failure it
- * has already reported, and the retry runs on every poll.
+ * Replace the local settings with the venue's full desired state from the pull
+ * channel: a field it omits is unset in the database. `hash` is the backend's,
+ * stored verbatim for the next poll to echo. `quiet` silences this apply's own
+ * logs while the caller retries a failure it has already reported.
  */
 export const applyDesiredSettings = async (
   incoming: any,
-  options: {
-    authoritative?: boolean;
-    hash?: string;
-    quiet?: boolean;
-    source: string;
-  }
-): Promise<{ isFirstClaim: boolean; newSettings: ISettings }> => {
-  const quiet = options.quiet === true;
+  { hash, quiet = false }: { hash: string; quiet?: boolean }
+): Promise<void> => {
   const oldSettings = getSettings();
 
   // Venue guard: reject settings sync from a different venue
   const ownVenueId = oldSettings.venueId || getModems(oldSettings)[0]?.venueId;
   const incomingVenueId = incoming.venueId;
-  const isFirstClaim = !ownVenueId && !!incomingVenueId;
 
   if (ownVenueId && incomingVenueId && incomingVenueId !== ownVenueId) {
     throw new VenueMismatchError(ownVenueId, incomingVenueId);
   }
 
-  const printers: IPrinterSettings[] = incoming.printers.map(
-    (printer: IPrinterSettings) => {
-      // The schema rejects null outright, so neither marker can be passed
-      // through: undefined means "not sent, keep what is local", null means the
-      // field was cleared in the database and has to fall back to the schema
-      // default instead of inheriting the local value.
-      const entries = Object.entries(printer);
-      const cleaned = Object.fromEntries(
-        entries.filter(([, v]) => v !== undefined && v !== null)
-      );
-      const clearedKeys = entries
-        .filter(([, v]) => v === null)
-        .map(([key]) => key);
-      const sanitizedIp =
-        typeof printer.ip === 'string'
-          ? printer.ip.replace('\r', '')
-          : undefined;
-      // Only a partial push merges onto the local printer. An authoritative one
-      // must not: a field it omits is unset in the database, and carrying the
-      // local value over would leave drift the acknowledged hash calls in sync.
-      const local = options.authoritative
-        ? {}
-        : oldSettings.printers.find(
-            (p) =>
-              (sanitizedIp !== undefined &&
-                p.ip === sanitizedIp &&
-                p.ip !== '') ||
-              (p.port === printer.port && p.port !== '')
-          ) || {};
-      const merged: Record<string, unknown> = {
-        ...local,
-        ...cleaned,
-        ...(sanitizedIp !== undefined ? { ip: sanitizedIp } : {}),
-      };
+  // A cleared field can arrive as null, which the schema rejects for the whole
+  // venue: drop it so the default applies.
+  const printers = incoming.printers.map((printer: Record<string, unknown>) => {
+    const cleaned = Object.fromEntries(
+      Object.entries(printer).filter(([, v]) => v !== null)
+    );
 
-      clearedKeys.forEach((key) => delete merged[key]);
-
-      return merged as IPrinterSettings;
+    if (typeof cleaned.ip === 'string') {
+      cleaned.ip = cleaned.ip.replace('\r', '');
     }
-  );
+    return cleaned;
+  });
 
   // Force own venueId — accept first time, lock after.
-  // Preserve an existing wsSecret if a sync omits it, so a stale FE push
-  // can't wipe the secret already on disk.
+  // The pull payload never carries wsSecret, so keep the one on disk.
   const parsed = Settings.parse({
     ...incoming,
     printers,
-    syncedHash: options.hash,
+    syncedHash: hash,
     venueId: ownVenueId || incomingVenueId,
     wsSecret: incoming.wsSecret || oldSettings.wsSecret,
   });
@@ -207,13 +164,9 @@ export const applyDesiredSettings = async (
     modems,
   };
 
-  // A push that changes nothing still arrives on every page mount and after
-  // every LAN push (the backend re-delivers what it sees as unsynced). Record
-  // the hash and skip setupPrinters: rebuilding identical printer handles only
-  // churns them.
+  // A change to fields the PS does not keep (formatting) still moves the hash.
+  // Record it and skip setupPrinters: rebuilding identical handles only churns.
   if (settingsFingerprint(newSettings) === settingsFingerprint(oldSettings)) {
-    const hash = options.hash ?? oldSettings.syncedHash;
-
     // persistPending: an earlier write failed, so settings.json is behind even
     // though this payload changes nothing. This is the retry.
     if (hash !== oldSettings.syncedHash || persistPending) {
@@ -227,9 +180,9 @@ export const applyDesiredSettings = async (
     // so only the dead ones are revived.
     await reconcileModems(modems);
 
-    if (!quiet) logger.info(`Settings unchanged from ${options.source}`);
+    if (!quiet) logger.info('Settings unchanged from pull channel');
 
-    return { isFirstClaim, newSettings: getSettings() };
+    return;
   }
 
   updateSettings(newSettings);
@@ -238,7 +191,5 @@ export const applyDesiredSettings = async (
   setupPrinters(newSettings);
   await reconcileModems(modems);
 
-  if (!quiet) logger.info(`Settings applied from ${options.source}`);
-
-  return { isFirstClaim, newSettings };
+  if (!quiet) logger.info('Settings applied from pull channel');
 };
