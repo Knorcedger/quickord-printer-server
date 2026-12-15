@@ -2,11 +2,11 @@
 
 ## Overview
 
-Node.js/TypeScript Express server (port 7810) that bridges the Quickord restaurant ordering platform with ESC/POS thermal printers. Receives order data via HTTP from the Quickord web app, formats it, and sends it to configured printers via TCP (network) or serial (USB).
+Node.js/TypeScript Express server (port 7810) that bridges the Quickord restaurant ordering platform with ESC/POS thermal printers. It pulls print jobs the backend has already formatted and sends them to configured printers via TCP (network) or a device path (USB/shared). Formatting lives in the backend only.
 
 ### Backend channel
 
-The server talks to the backend over a **single HTTP long-poll pull channel** (`pullClient.ts`): it polls for its venue's pending print jobs, runs each through `printJob.ts`, and reports outcomes back over HTTP. The same channel carries liveness, control ops (check printers / scan network / restart / update), test prints, and version reporting. When the pull channel is down the backend returns `PS_OFFLINE_NO_FALLBACK` and nothing prints; the LAN print fallback was removed for every venue (backend `LAN_FALLBACK_VENUE_IDS` is no longer read).
+The server talks to the backend over a **single HTTP long-poll pull channel** (`pullClient.ts`): it polls for its venue's pending print jobs, runs each through `printJob.ts`, and reports outcomes back over HTTP. The same channel carries liveness, control ops (check printers / scan network / restart / update), test prints, and version reporting. When the pull channel is down the backend returns `PS_OFFLINE_NO_FALLBACK` and nothing prints. There is no LAN print path: the HTTP server only serves `GET /`, `GET|POST /settings` (bootstrap) and `GET /status`, and answers everything else with a JSON 404 `ROUTE_NOT_FOUND`.
 
 ## Tech Stack
 
@@ -23,25 +23,22 @@ The server talks to the backend over a **single HTTP long-poll pull channel** (`
 src/
 ├── index.ts                    # Entry point - Express server, routes, startup
 ├── modules/
-│   ├── printer.ts              # Core print logic - all print formatting and sending
+│   ├── printer.ts              # Printer registry, WiFi keep-alive, checkPrinters
 │   ├── pullClient.ts           # Long-poll pull loop — sole backend channel (see below)
-│   ├── printJob.ts             # Raw ESC/POS job execution (TCP/local), per-printer serialization
+│   ├── printJob.ts             # Raw ESC/POS job execution (TCP/local)
+│   ├── printerQueue.ts         # Per-printer job serialization
+│   ├── usbPrinter.ts           # Windows shared-printer online check
 │   ├── psIdentity.ts           # venueId/secret/version accessors + restart trigger
 │   ├── api.ts                  # Backend GraphQL calls (IP register, error reporting)
 │   ├── backendUrl.ts           # Derives the backend HTTP base from QUICKORD_API_URL
 │   ├── settings.ts             # Zod schemas, settings load/save to settings.json
-│   ├── common.ts               # Utilities: transliteration (tr), text formatting, images
 │   ├── modem.ts                # Serial modem for phone call routing
 │   ├── netDiagnostics.ts       # One-line network probe logged when a poll outage starts
 │   ├── network.ts              # Network scanner for printer discovery, ARP table reader
 │   ├── printerAddress.ts       # Finds a network printer by MAC after DHCP moves it
-│   ├── logger.ts               # File logging with rotation
-│   ├── translations.ts         # i18n (EN, EL)
-│   └── interfaces.ts           # TypeScript interfaces
+│   └── logger.ts               # File logging with rotation
 ├── resolvers/
-│   ├── printOrders.ts          # POST /print-orders handler + Zod validation
-│   ├── settings.ts             # GET/POST /settings handler
-│   └── testPrint.ts            # POST /test-print handler
+│   └── settings.ts             # POST /settings bootstrap handler
 └── autoupdate/
     └── autoupdate.ts           # GitHub release auto-update after startup
 ```
@@ -132,8 +129,7 @@ To change service config (start mode, dependencies, failure actions) on already-
 
 ## Key Patterns
 
-- **Transliteration**: All printed text passes through `tr(text, settings.transliterate)` from `common.ts`. When enabled, converts Greek → Latin characters. Every `printer.println()` / `printer.print()` call with translatable text must use this wrapper.
-- **Settings are per-printer**: Each printer in the `settings.json` array has its own configuration (categories, character set, transliterate, etc.)
+- **Settings are per-printer**: Each printer in the `settings.json` array has its own configuration. The schema still parses the formatting fields (categories, documents, `textOptions`, `transliterate`, `characterSet`…) because the backend sends them, but the PS reads only the addresses and the modems.
 - **Settings come from the backend**: the database is the source of truth. Each poll echoes `syncedHash`; when it differs, the poll answer carries the full desired settings, applied by `applyDesiredSettings` and cached in `settings.json`.
 - **Moved printers are found by MAC**: the backend stores each network printer's MAC and ships it in the settings. The PS reads it from the ARP table for every printer once per process after the first poll, for every printer without one each time new settings apply (a printer saved from a scan, or one whose IP was edited), and after a successful TCP print while the backend has none, and posts it to `/print-jobs/printer-mac` only when it differs. Scan results carry each printer's own MAC for display; the dashboard never saves it. When a print fails as `PRINTER_OFFLINE`, one /24 scan on port 9100 (shared per subnet, skipping printers mid-job) looks for that MAC at exactly one other IP that no configured printer uses; the job is retried there and the move is reported to the backend (`/print-jobs/printer-address`), which owns the IP. Until the new IP arrives in settings, jobs for the old IP are redirected locally for up to 10 minutes, only while the same printer is still configured there, and queue under the new IP. A MAC shared by several IPs (router, Wi-Fi extender) is never reported. The backend drops the MAC when someone edits the IP, and refuses a MAC another printer of the venue holds.
 - **Poll outages log a network probe**: when fetch and curl both fail a poll with no HTTP answer, `netDiagnostics.ts` logs one `network diagnostics` warn line per episode: local IPv4s, default gateway ping (Windows only), DNS for the backend host, TCP to each resolved backend address, and TCP to `1.1.1.1:443`. It runs off the poll loop and never delays a retry.

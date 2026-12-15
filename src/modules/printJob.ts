@@ -12,7 +12,7 @@ import {
   types as PrinterTypes,
   printer as ThermalPrinter,
 } from 'node-thermal-printer';
-import { isUSBPrinterOnline } from './common';
+import { isUSBPrinterOnline } from './usbPrinter';
 import logger from './logger';
 import {
   confirmPrinterMove,
@@ -173,7 +173,8 @@ export function executePrintJob(
   const buffer = Buffer.from(data, 'base64');
 
   // Key the queue by the physical target (ip for TCP, device path for local),
-  // after any redirect to a moved printer's new IP.
+  // after any redirect to a moved printer's new IP; printerQueueKey in
+  // printer.ts must match so checkPrinters sees the job.
   const queueKey = (printerIp && resolvePrinterIp(printerIp)) || printerPort!;
   const queuedAt = Date.now();
   enqueuePrinterJob(queueKey, async () => {
