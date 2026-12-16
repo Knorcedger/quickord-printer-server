@@ -55,6 +55,15 @@ describe('failed-release marker', () => {
     expect(readFailedRelease(builds())?.attempts).toBe(2);
   });
 
+  it('spends every attempt at once on a failure retrying cannot fix', () => {
+    noteFailedRelease(dirs.installDir, undefined, { final: true });
+    expect(readFailedRelease(builds())).toEqual({
+      attempts: MAX_RELEASE_ATTEMPTS,
+      version: 'v2026.09.07-019300',
+    });
+    expect(overCapRelease(dirs.installDir, false)).not.toBeNull();
+  });
+
   it('restarts the count when a different release fails', () => {
     noteFailedRelease(dirs.installDir);
     noteFailedRelease(dirs.installDir);

@@ -926,7 +926,8 @@ export function clearFailedRelease(buildsDir: string): void {
  */
 export function noteFailedRelease(
   installDir: string,
-  releaseVersion?: string
+  releaseVersion?: string,
+  options: { final?: boolean } = {}
 ): void {
   if (!installDir) return;
   const buildsDir = path.join(installDir, 'builds');
@@ -941,7 +942,12 @@ export function noteFailedRelease(
   if (!version) return;
 
   const previous = readFailedRelease(buildsDir);
-  const attempts = (previous?.version === version ? previous.attempts : 0) + 1;
+  const counted = (previous?.version === version ? previous.attempts : 0) + 1;
+  // A failure that retrying cannot change (the build will not run here at all)
+  // spends every attempt at once instead of costing the venue two more outages.
+  const attempts = options.final
+    ? Math.max(counted, MAX_RELEASE_ATTEMPTS)
+    : counted;
   try {
     fs.writeFileSync(
       failedReleasePath(buildsDir),
@@ -1810,10 +1816,10 @@ async function logUpdaterPreamble(): Promise<void> {
 let updaterFailureNoted = false;
 
 /** Count this run against the release, once per process. */
-function noteUpdaterFailure(): void {
+function noteUpdaterFailure(options: { final?: boolean } = {}): void {
   if (updaterFailureNoted) return;
   updaterFailureNoted = true;
-  noteFailedRelease(destDir);
+  noteFailedRelease(destDir, undefined, options);
 }
 
 // The marker must land before the old install starts: its boot-time check
@@ -1942,10 +1948,37 @@ async function runUpdater(path: string[]): Promise<boolean> {
     return restartAfterFailure();
   }
 
-  // Only now, with a verified new build on disk, is the backup expendable.
-  await safeCleanup(backup.path);
   await applyServiceConfig();
-  return startServiceOrFallback(destDir);
+
+  // The backup stays until the new build is actually running. A build that is
+  // complete on disk can still be refused at launch: Smart App Control / WDAC
+  // block an unsigned exe that has no reputation yet, and AV can quarantine it.
+  // Deleting the backup first left such a venue with a stopped service and
+  // nothing to go back to (Bad Medicine, v2026.12.15, 2026-12-16).
+  if (await startServiceOrFallback(destDir)) {
+    await safeCleanup(backup.path);
+    return true;
+  }
+
+  updateLogError(
+    'The new build is installed but will not start on this machine. Rolling back to the previous install.'
+  );
+  // Nothing is listening, but the SCM may still be retrying the service.
+  await stopServiceAndFreePort(port);
+
+  if (!(await restoreInstall(backup, destDir))) {
+    updateLogError(
+      `CRITICAL: the new build will not start and the rollback failed. The previous install is at ${backup.path}; restore it manually.`
+    );
+    return false;
+  }
+  updateLog('Previous install restored after the new build failed to start.');
+  await applyServiceConfig();
+  // The same binary will be refused the same way next time, so do not let the
+  // boot-time check walk the venue through this outage again. The marker goes
+  // into the restored install, which is the one that reads it.
+  noteUpdaterFailure({ final: true });
+  return restartAfterFailure();
   // The temp folder is left behind on purpose: this process lives in it. The
   // newly started server sweeps it on boot (sweepTempUpdateDirs).
 }
