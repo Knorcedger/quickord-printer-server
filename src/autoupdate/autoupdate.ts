@@ -31,6 +31,11 @@ import {
   parseServiceStatusName,
   type ServiceState,
 } from './serviceState';
+import {
+  describeStartFailure,
+  type StartFailure,
+  startFailureEventsCmd,
+} from './startFailure';
 
 nconf.argv().env().file({ file: './config.json' });
 let path2 = '';
@@ -1937,6 +1942,13 @@ export function readUpdaterIdentity(): { venueId: string; version: string } {
   return { venueId: venueId || 'unknown', version: version || 'unknown' };
 }
 
+async function explainStartFailure(failure: StartFailure): Promise<string> {
+  const { output } = await runCmd(startFailureEventsCmd(failure), 30_000);
+  const cause = describeStartFailure(failure, output);
+  updateLogError(`Start failure: ${cause}.`);
+  return cause;
+}
+
 // Always after the restart attempt, so reporting never prolongs the outage.
 async function raiseUpdateIncident(outcome: string): Promise<void> {
   try {
@@ -2072,14 +2084,15 @@ async function runUpdater(path: string[]): Promise<boolean> {
 
   // The backup stays until the new build serves: Smart App Control or AV can
   // still refuse an exe that copied fine.
-  if (
-    (await startServiceOrFallback(destDir)) &&
-    (await waitUntilServing(port))
-  ) {
+  const launchedAt = Date.now();
+  const started = await startServiceOrFallback(destDir);
+
+  if (started && (await waitUntilServing(port))) {
     updateLog('The new build is serving.');
     await safeCleanup(backup.path);
     return true;
   }
+  const failure: StartFailure = { from: launchedAt, started, to: Date.now() };
 
   updateLogError(
     'The new build is installed but does not serve on this machine. Rolling back to the previous install.'
@@ -2090,7 +2103,7 @@ async function runUpdater(path: string[]): Promise<boolean> {
       `CRITICAL: the new build does not serve and the rollback failed. The previous install is at ${backup.path}; restore it manually.`
     );
     await raiseUpdateIncident(
-      `the new build does not start and the rollback failed. The printer server is DOWN; restore it by hand from ${basename(backup.path)}.`
+      `${await explainStartFailure(failure)}. The rollback failed too. The printer server is DOWN; restore it by hand from ${basename(backup.path)}.`
     );
     return false;
   }
@@ -2104,10 +2117,12 @@ async function runUpdater(path: string[]): Promise<boolean> {
     (await startServiceOrFallback(destDir, {
       suppressUpdates: !hasBootUpdateGuard(destDir),
     })) && (await waitUntilServing(port));
+  // Read only now: the venue is already back up.
+  const cause = await explainStartFailure(failure);
   await raiseUpdateIncident(
     restarted
-      ? 'the new build does not start. Rolled back, the previous version is running again.'
-      : 'the new build does not start. Rolled back, but the previous version does not answer either: the printer server is DOWN.'
+      ? `${cause}. Rolled back, the previous version is running again.`
+      : `${cause}. Rolled back, but the previous version does not answer either: the printer server is DOWN.`
   );
   return false;
   // The temp folder is left behind on purpose: this process lives in it. The
