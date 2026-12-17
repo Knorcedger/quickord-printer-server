@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import { createWriteStream } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, sep } from 'node:path';
+import { basename, dirname, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { exec, spawn } from 'node:child_process';
 import * as path from 'node:path';
@@ -17,6 +17,7 @@ import {
   isCheapRetryableFetchError,
   tryFetchWithFallback,
 } from '../modules/http';
+import { reportUpdateFailure } from '../modules/api';
 import { isPackagedExe } from '../modules/installDir';
 import {
   flushUpdateLog,
@@ -943,8 +944,7 @@ export function noteFailedRelease(
 
   const previous = readFailedRelease(buildsDir);
   const counted = (previous?.version === version ? previous.attempts : 0) + 1;
-  // A failure that retrying cannot change (the build will not run here at all)
-  // spends every attempt at once instead of costing the venue two more outages.
+  // `final` spends every attempt at once: each retry would be another outage.
   const attempts = options.final
     ? Math.max(counted, MAX_RELEASE_ATTEMPTS)
     : counted;
@@ -1575,6 +1575,11 @@ async function restoreInstall(
   installDir: string
 ): Promise<boolean> {
   try {
+    // A retry must never delete the install when there is nothing to put back.
+    if (!fs.existsSync(backup.path)) {
+      throw new Error(`no backup at ${backup.path}`);
+    }
+
     if (backup.moved) {
       await removePath(installDir);
       await fsp.rename(backup.path, installDir);
@@ -1593,6 +1598,82 @@ async function restoreInstall(
       err.message || err
     );
     return false;
+  }
+}
+
+const RESTORE_ATTEMPTS = 3;
+const RESTORE_RETRY_MS = 5_000;
+
+/**
+ * `restoreInstall` with retries: a build that comes up late, or an AV scan,
+ * locks files for a few seconds. `freeInstall` runs before every attempt.
+ */
+export async function restoreInstallWithRetry(
+  backup: InstallBackup,
+  installDir: string,
+  freeInstall: () => Promise<unknown>,
+  retryMs = RESTORE_RETRY_MS
+): Promise<boolean> {
+  for (let attempt = 1; attempt <= RESTORE_ATTEMPTS; attempt += 1) {
+    await freeInstall();
+
+    if (await restoreInstall(backup, installDir)) return true;
+
+    if (attempt < RESTORE_ATTEMPTS) await sleep(retryMs);
+  }
+  return false;
+}
+
+/**
+ * Stop whatever runs from the install. The port alone is not enough: a build
+ * that has just launched locks its exe before it listens.
+ */
+async function freeInstallDir(installDir: string, port: number): Promise<void> {
+  await stopServiceAndFreePort(port);
+  const exe = path
+    .resolve(installDir, 'builds', 'printerServer.exe')
+    .replace(/'/g, "''");
+  await runCmd(
+    `powershell -NoProfile -NonInteractive -Command "Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq '${exe}' } | Stop-Process -Force"`,
+    15_000
+  );
+}
+
+const SERVING_TIMEOUT_MS = 90_000;
+const SERVING_SETTLE_MS = 5_000;
+
+async function answersStatus(port: number): Promise<boolean> {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/status`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    await response.body?.cancel();
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Is the new build really serving? WinSW reports Running as soon as it has
+ * spawned the exe, even when the app dies a moment later, so ask the app, and
+ * ask again after a settle window.
+ */
+export async function waitUntilServing(
+  port: number,
+  timeoutMs = SERVING_TIMEOUT_MS,
+  settleMs = SERVING_SETTLE_MS
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await answersStatus(port)) {
+      await sleep(settleMs);
+
+      if (await answersStatus(port)) return true;
+    }
+
+    if (Date.now() >= deadline) return false;
+    await sleep(Math.min(1_000, settleMs));
   }
 }
 
@@ -1754,14 +1835,20 @@ export default async function autoUpdate(path: string[]) {
       // serves from this temp copy. Hand the machine back to the install instead.
       updateLogError('Updater crashed:', err);
       noteUpdaterFailure();
+      let restarted = false;
       try {
-        if (destDir) await startServiceOrFallback(destDir);
+        if (destDir) restarted = await startServiceOrFallback(destDir);
       } catch (startErr) {
         updateLogError(
           'Could not restart the service after the crash:',
           startErr
         );
       }
+      await raiseUpdateIncident(
+        restarted
+          ? 'the updater crashed; the printer server was started again.'
+          : 'the updater crashed and the printer server is DOWN.'
+      );
     } finally {
       // Every exit path, including a throw: the runs worth reading are the ones
       // that failed. destDir is set by runUpdater before anything can throw.
@@ -1830,6 +1917,34 @@ async function restartAfterFailure(
   noteUpdaterFailure();
   await startServiceOrFallback(destDir, options);
   return false;
+}
+
+/** The updater's cwd is the new build, which holds a copy of the settings. */
+export function readUpdaterIdentity(): { venueId: string; version: string } {
+  let venueId = '';
+  let version = '';
+  try {
+    const settings = JSON.parse(fs.readFileSync('settings.json', 'utf-8'));
+    venueId = settings?.venueId || settings?.modems?.[0]?.venueId || '';
+  } catch {
+    // Not provisioned yet, or the copy never happened.
+  }
+  try {
+    version = fs.readFileSync('version', 'utf-8').trim();
+  } catch {
+    // Reported as unknown.
+  }
+  return { venueId: venueId || 'unknown', version: version || 'unknown' };
+}
+
+// Always after the restart attempt, so reporting never prolongs the outage.
+async function raiseUpdateIncident(outcome: string): Promise<void> {
+  try {
+    await reportUpdateFailure({ ...readUpdaterIdentity(), outcome });
+    updateLog('Reported the failed update to the backend.');
+  } catch (err) {
+    updateLogError('Could not report the failed update:', err);
+  }
 }
 
 /**
@@ -1919,6 +2034,8 @@ async function runUpdater(path: string[]): Promise<boolean> {
     return restartAfterFailure();
   }
 
+  const freeInstall = () => freeInstallDir(destDir, port);
+
   try {
     await fsp.mkdir(destDir, { recursive: true });
     updateLog('paths: ', srcDir, destDir);
@@ -1934,12 +2051,15 @@ async function runUpdater(path: string[]): Promise<boolean> {
     updateLogError('Copy of the new build failed:', err.message || err);
     updateLogError('Restoring the previous install from the backup.');
 
-    if (!(await restoreInstall(backup, destDir))) {
+    if (!(await restoreInstallWithRetry(backup, destDir, freeInstall))) {
       // Starting here would run a knowingly incomplete install. Leave the
       // backup in place and say exactly where it is instead — a service that
       // is down is recoverable by hand, a corrupted one silently misprints.
       updateLogError(
         `CRITICAL: ${destDir} is incomplete and the rollback failed. The previous install is at ${backup.path}; restore it manually. Not starting the service.`
+      );
+      await raiseUpdateIncident(
+        `the copy and the rollback both failed. The printer server is DOWN; restore it by hand from ${basename(backup.path)}.`
       );
       return false;
     }
@@ -1950,35 +2070,46 @@ async function runUpdater(path: string[]): Promise<boolean> {
 
   await applyServiceConfig();
 
-  // The backup stays until the new build is actually running. A build that is
-  // complete on disk can still be refused at launch: Smart App Control / WDAC
-  // block an unsigned exe that has no reputation yet, and AV can quarantine it.
-  // Deleting the backup first left such a venue with a stopped service and
-  // nothing to go back to (Bad Medicine, v2026.12.15, 2026-12-16).
-  if (await startServiceOrFallback(destDir)) {
+  // The backup stays until the new build serves: Smart App Control or AV can
+  // still refuse an exe that copied fine.
+  if (
+    (await startServiceOrFallback(destDir)) &&
+    (await waitUntilServing(port))
+  ) {
+    updateLog('The new build is serving.');
     await safeCleanup(backup.path);
     return true;
   }
 
   updateLogError(
-    'The new build is installed but will not start on this machine. Rolling back to the previous install.'
+    'The new build is installed but does not serve on this machine. Rolling back to the previous install.'
   );
-  // Nothing is listening, but the SCM may still be retrying the service.
-  await stopServiceAndFreePort(port);
 
-  if (!(await restoreInstall(backup, destDir))) {
+  if (!(await restoreInstallWithRetry(backup, destDir, freeInstall))) {
     updateLogError(
-      `CRITICAL: the new build will not start and the rollback failed. The previous install is at ${backup.path}; restore it manually.`
+      `CRITICAL: the new build does not serve and the rollback failed. The previous install is at ${backup.path}; restore it manually.`
+    );
+    await raiseUpdateIncident(
+      `the new build does not start and the rollback failed. The printer server is DOWN; restore it by hand from ${basename(backup.path)}.`
     );
     return false;
   }
-  updateLog('Previous install restored after the new build failed to start.');
+  updateLog('Previous install restored after the new build failed to serve.');
   await applyServiceConfig();
-  // The same binary will be refused the same way next time, so do not let the
-  // boot-time check walk the venue through this outage again. The marker goes
-  // into the restored install, which is the one that reads it.
+  // A retry might work, but each one is another outage: leave it to the next
+  // release or an explicit update.
   noteUpdaterFailure({ final: true });
-  return restartAfterFailure();
+  // Installs that ignore the marker would download this release again on boot.
+  const restarted =
+    (await startServiceOrFallback(destDir, {
+      suppressUpdates: !hasBootUpdateGuard(destDir),
+    })) && (await waitUntilServing(port));
+  await raiseUpdateIncident(
+    restarted
+      ? 'the new build does not start. Rolled back, the previous version is running again.'
+      : 'the new build does not start. Rolled back, but the previous version does not answer either: the printer server is DOWN.'
+  );
+  return false;
   // The temp folder is left behind on purpose: this process lives in it. The
   // newly started server sweeps it on boot (sweepTempUpdateDirs).
 }

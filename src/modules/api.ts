@@ -75,6 +75,25 @@ const buildAddErrorMutation = (
 ): string =>
   `mutation { addError(message: "${escapeGraphqlString(message)}", url: "${escapeGraphqlString(url)}", query: "${escapeGraphqlString(JSON.stringify(details))}") { _id } }`;
 
+// Straight through curl: both reporters run when the normal path is suspect.
+const sendIncident = async (
+  apiUrl: string,
+  message: string,
+  url: string,
+  details: Record<string, unknown>
+): Promise<void> => {
+  const query = buildAddErrorMutation(message, url, details);
+  const result = await withTempJsonPayload({ query }, (tempFilePath) =>
+    curlExecJson(
+      `curl -s --connect-timeout ${CURL_CONNECT_TIMEOUT_S} -m ${API_TIMEOUT_S} -X POST "${apiUrl}" -H "Content-Type: application/json" -H "apikey: ${APIKEY}" -H "appId: ${APPID}" --data-binary "@${tempFilePath}"`
+    )
+  );
+
+  if (result?.errors) {
+    throw new Error(`addError was refused: ${JSON.stringify(result.errors)}`);
+  }
+};
+
 // Reports a printer-server fetch failure to the BE by calling the existing
 // `addError` GraphQL mutation. Uses curl directly to avoid recursion through
 // the fetch path that just failed. Skipped when the network is fully down.
@@ -97,7 +116,7 @@ const reportFetchFailure = async (
   // blipping. socketReused=false alongside it rules out stale keep-alive.
   const streak = failure.consecutiveFallbacks;
   const message = `Problem: printer-server fetch failed for ${failure.method} ${failure.url} for venue ${venueId} — ${failure.fetchErrorName || 'Error'}: ${failure.fetchErrorMessage || 'unknown'} (fetch tried ${failure.fetchAttempts}×, curl ${failure.curlOk ? 'ok' : 'failed'}${streak ? `, ${streak} consecutive fallbacks` : ''})`;
-  const mutation = buildAddErrorMutation(message, failure.url, {
+  const details = {
     consecutiveFallbacks: failure.consecutiveFallbacks,
     curlDurationMs: failure.curlDurationMs,
     curlOk: failure.curlOk,
@@ -108,17 +127,53 @@ const reportFetchFailure = async (
     responseStatus: failure.responseStatus,
     socketReused: failure.socketReused,
     venueId,
-  });
+  };
 
   try {
-    await withTempJsonPayload({ query: mutation }, (tempFilePath) =>
-      curlExecJson(
-        `curl -s --connect-timeout ${CURL_CONNECT_TIMEOUT_S} -m ${API_TIMEOUT_S} -X POST "${apiUrl}" -H "Content-Type: application/json" -H "apikey: ${APIKEY}" -H "appId: ${APPID}" --data-binary "@${tempFilePath}"`
-      )
-    );
+    await sendIncident(apiUrl, message, failure.url, details);
     logger.info('Reported fetch failure to BE');
   } catch (err) {
     logger.error('Failed to report fetch failure to BE:', err);
+  }
+};
+
+export interface UpdateFailure {
+  /** What happened and what state the venue is in now. */
+  outcome: string;
+  venueId: string;
+  version: string;
+}
+
+const UPDATE_REPORT_ATTEMPTS = 3;
+const UPDATE_REPORT_RETRY_MS = 10_000;
+
+/**
+ * Raise an incident for a failed update. Sent by the updater itself, since a
+ * failed rollback leaves no server to send it. Throws when no attempt landed.
+ */
+export const reportUpdateFailure = async (
+  { outcome, venueId, version }: UpdateFailure,
+  retryMs = UPDATE_REPORT_RETRY_MS
+): Promise<void> => {
+  const apiUrl = nconf.get('QUICKORD_API_URL');
+
+  if (!apiUrl) throw new Error('QUICKORD_API_URL is not configured');
+
+  // The Slack alert skips any line containing "admin", so no full paths either
+  // (C:\Users\Admin\...).
+  const message = `Problem: printer-server update to ${version} failed for venue ${venueId}: ${outcome}`;
+
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await sendIncident(apiUrl, message, 'printer-server/update', {
+        venueId,
+        version,
+      });
+      return;
+    } catch (err) {
+      if (attempt >= UPDATE_REPORT_ATTEMPTS) throw err;
+      await sleep(retryMs);
+    }
   }
 };
 
