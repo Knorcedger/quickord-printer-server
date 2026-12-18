@@ -9,6 +9,8 @@ export interface StartFailure {
   /** Did the exe stay up at all? */
   started: boolean;
   to: number;
+  /** WinSW's own start error, e.g. an application control policy block. */
+  winsw?: string;
 }
 
 const EVENT_MEANING: Record<number, string> = {
@@ -46,7 +48,7 @@ export function startFailureEventsCmd(
 }
 
 export function describeStartFailure(
-  { started }: StartFailure,
+  { started, winsw }: StartFailure,
   eventsOutput: string
 ): string {
   const what = started
@@ -57,8 +59,72 @@ export function describeStartFailure(
     .filter((line) => /^\d+$/.test(line) && EVENT_MEANING[Number(line)])
     .map((id) => `${EVENT_MEANING[Number(id)]} event ${id})`);
 
+  if (winsw) causes.push(`WinSW said "${winsw}"`);
+
   if (causes.length) return `${what}: ${causes.join(', ')}`;
   return lines.includes(DONE)
     ? `${what}: no Windows block or crash event found`
     : `${what}: the Windows events could not be read`;
+}
+
+/**
+ * WinSW 2 writes its log in the ANSI code page (1253 on a Greek Windows), so
+ * text that is not valid UTF-8 is read in that page.
+ */
+export function decodeLog(log: Buffer, ansiCodePage?: number): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(log);
+  } catch {
+    // Not UTF-8.
+  }
+  try {
+    if (ansiCodePage)
+      return new TextDecoder(`windows-${ansiCodePage}`).decode(log);
+  } catch {
+    // A code page this Node build has no table for.
+  }
+  return log.toString('latin1');
+}
+
+// `2026-12-16 21:47:08,425 ERROR - Failed to start service.`, in local time.
+const WINSW_ENTRY =
+  /^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d),(\d{3}) (\w+)\s+- (.*)$/;
+const WINSW_ERROR_MAX = 300;
+
+/**
+ * The last ERROR WinSW logged since `since` (epoch ms), with the exception on
+ * the line after it. The message stays as Windows wrote it, in any language.
+ */
+export function winswStartError(log: string, since: number): null | string {
+  const lines = log.split(/\r?\n/);
+  let found = '';
+  lines.forEach((line, index) => {
+    const [, date, time, ms, level, message = ''] =
+      WINSW_ENTRY.exec(line) ?? [];
+
+    if (level !== 'ERROR') return;
+    // No zone suffix: parsed as local time, which is what WinSW writes.
+    const at = new Date(`${date}T${time}.${ms}`).getTime();
+
+    // Slack for the two clocks rounding differently.
+    if (at < since - 2_000) return;
+    const next = lines[index + 1]?.trim() ?? '';
+    const exception = WINSW_ENTRY.test(next)
+      ? ''
+      : next.replace(/^System\.(?:\w+\.)*/, '');
+    found = [message.trim().replace(/\.$/, ''), exception]
+      .filter(Boolean)
+      .join(': ');
+  });
+
+  if (!found) return null;
+  // Paths reveal the user folder, and the Slack alert skips any line with
+  // "admin" in it.
+  const clean = found
+    .replace(/[A-Za-z]:\\[^\s"']*\\([^\s"'\\]+)/g, '$1')
+    .replace(/admin/gi, 'adm-n')
+    .replace(/\s+/g, ' ');
+  return clean.length > WINSW_ERROR_MAX
+    ? `${clean.slice(0, WINSW_ERROR_MAX)}…`
+    : clean;
 }
