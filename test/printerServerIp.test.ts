@@ -20,6 +20,13 @@ vi.mock('../src/modules/logger', () => ({
   },
 }));
 
+const identity = vi.hoisted(() => ({ secret: '' }));
+
+vi.mock('../src/modules/psIdentity', () => ({
+  getVenueId: () => 'venue-1',
+  getWsSecret: () => identity.secret,
+}));
+
 vi.mock('../src/modules/http', () => ({
   __esModule: true,
   curlExecJson: vi.fn(),
@@ -263,5 +270,165 @@ describe('startPrinterServerIpRegistration', () => {
     expect(logger.error.mock.calls[1]?.[0]).toMatch(
       /^Printer server IP registration still failing — \d+ consecutive failures over \d+m/
     );
+  });
+});
+
+const rejected = (message: string) => ({
+  data: { errors: [{ message }] },
+  fetchAttempts: 1,
+  viaFallback: false,
+});
+
+describe('startPrinterServerIpRegistration rejected configuration', () => {
+  beforeEach(() => {
+    identity.secret = 'old-secret';
+    vi.useFakeTimers({ toNotFake: ['nextTick'] });
+    vi.setSystemTime(new Date('2026-09-03T10:00:00Z'));
+  });
+
+  afterEach(() => {
+    identity.secret = '';
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  // apiCall logs the raw GraphQL errors on its own; these are the loop's.
+  const registrationErrors = (logger: Mocked<Logger>) =>
+    logger.error.mock.calls.filter((call) =>
+      String(call[0]).startsWith('Printer server IP registration')
+    );
+
+  const loggedText = (logger: Mocked<Logger>) =>
+    JSON.stringify([
+      logger.error.mock.calls,
+      logger.warn.mock.calls,
+      logger.info.mock.calls,
+    ]);
+
+  it('stops resending a venue the backend does not have', async () => {
+    ifaces({ Ethernet: [['192.168.1.50']] });
+    const { api, logger, tryFetch } = await load();
+    tryFetch.mockResolvedValue(
+      rejected('updatePrinterServerIp.venueNotFound') as any
+    );
+
+    api.startPrinterServerIpRegistration('venue-9');
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+
+    // Was 4 at 15s then one a minute, forever.
+    expect(tryFetch).toHaveBeenCalledTimes(1);
+    expect(registrationErrors(logger)).toHaveLength(1);
+    expect(registrationErrors(logger)[0]?.[0]).toMatch(
+      /venue venue-9 at 192\.168\.1\.50 rejected by the backend: updatePrinterServerIp rejected: updatePrinterServerIp\.venueNotFound/
+    );
+    expect(loggedText(logger)).not.toContain('old-secret');
+  });
+
+  it('re-checks a rejected configuration only every 6 hours', async () => {
+    ifaces({ Ethernet: [['192.168.1.50']] });
+    const { api, logger, tryFetch } = await load();
+    tryFetch.mockResolvedValue(
+      rejected('updatePrinterServerIp.packageNotActive') as any
+    );
+
+    api.startPrinterServerIpRegistration('venue-10');
+    await vi.advanceTimersByTimeAsync(6 * 60 * 60_000 + 60_000);
+
+    expect(tryFetch).toHaveBeenCalledTimes(2);
+    // The re-check is quiet: the full dump is already in the log.
+    expect((tryFetch.mock.calls[1]?.[0] as any).suppressFailureLogs).toBe(true);
+    expect(registrationErrors(logger)).toHaveLength(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      'Printer server IP registration still rejected: updatePrinterServerIp.packageNotActive'
+    );
+  });
+
+  it('keeps retrying errors it does not know to be permanent', async () => {
+    ifaces({ Ethernet: [['192.168.1.50']] });
+    const { api, tryFetch } = await load();
+    tryFetch.mockResolvedValue(
+      rejected('updatePrinterServerIp.venueNotFound') as any
+    );
+    tryFetch.mockResolvedValueOnce(rejected('Internal server error') as any);
+    tryFetch.mockResolvedValueOnce({
+      ...rejected('forbidden'),
+      data: {
+        errors: [
+          { message: 'forbidden' },
+          { message: 'Internal server error' },
+        ],
+      },
+    } as any);
+
+    api.startPrinterServerIpRegistration('venue-11');
+    await vi.advanceTimersByTimeAsync(31_000);
+
+    // Two transient answers, then the permanent one stops it.
+    expect(tryFetch).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    expect(tryFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('resumes as soon as the secret is corrected', async () => {
+    ifaces({ Ethernet: [['192.168.1.50']] });
+    const { api, logger, tryFetch } = await load();
+    tryFetch.mockResolvedValue(rejected('forbidden') as any);
+
+    api.startPrinterServerIpRegistration('venue-12');
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(tryFetch).toHaveBeenCalledTimes(1);
+
+    identity.secret = 'new-secret';
+    tryFetch.mockResolvedValue(okResponse as any);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(tryFetch).toHaveBeenCalledTimes(2);
+    expect(logger.info).toHaveBeenCalledWith(
+      'Printer server IP registered successfully'
+    );
+    expect(loggedText(logger)).not.toMatch(/old-secret|new-secret/);
+
+    // Registered: back to watching the address only.
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    expect(tryFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries a rejected address after a DHCP change, then follows the lease', async () => {
+    ifaces({ Ethernet: [['192.168.1.50']] });
+    const { api, logger, tryFetch } = await load();
+    tryFetch.mockResolvedValue(
+      rejected('updatePrinterServerIp.invalidIp') as any
+    );
+
+    api.startPrinterServerIpRegistration('venue-13');
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(tryFetch).toHaveBeenCalledTimes(1);
+
+    tryFetch.mockResolvedValue(okResponse as any);
+    ifaces({ Ethernet: [['192.168.1.77']] });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(tryFetch).toHaveBeenCalledTimes(2);
+
+    ifaces({ Ethernet: [['192.168.1.78']] });
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(tryFetch).toHaveBeenCalledTimes(3);
+    expect(logger.info).toHaveBeenCalledWith(
+      'LAN IP changed 192.168.1.77 -> 192.168.1.78, re-registering'
+    );
+  });
+
+  it('pauses again when a transient retry turns into a rejection', async () => {
+    ifaces({ Ethernet: [['192.168.1.50']] });
+    const { api, tryFetch } = await load();
+    tryFetch
+      .mockRejectedValueOnce(new Error('fetch and curl both failed'))
+      .mockResolvedValue(
+        rejected('updatePrinterServerIp.venueNotFound') as any
+      );
+
+    api.startPrinterServerIpRegistration('venue-14');
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+
+    expect(tryFetch).toHaveBeenCalledTimes(2);
   });
 });
