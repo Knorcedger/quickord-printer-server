@@ -46,7 +46,6 @@ jobs:
           key: node-modules-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}
           restore-keys: |
             node-modules-${{ runner.os }}-
-          retention-days: 90
 
       # Cache Nexe builds (Node.js source & binaries)
       - name: Cache Nexe
@@ -89,3 +88,4 @@ jobs:
         with:
           name: quickord-cashier-server
           path: ./builds/quickord-cashier-server.zip
+          retention-days: 60
