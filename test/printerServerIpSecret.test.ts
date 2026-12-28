@@ -28,7 +28,10 @@ vi.mock('../src/modules/http', () => ({
   withTempJsonPayload: vi.fn(),
 }));
 
-import { registerPrinterServerIp } from '../src/modules/api';
+import {
+  registerPrinterServerIp,
+  RegistrationRejectedError,
+} from '../src/modules/api';
 
 const ok = {
   data: { updatePrinterServerIp: { ip: '192.168.1.50', status: 'ok' } },
@@ -79,6 +82,30 @@ describe('registerPrinterServerIp secret', () => {
     ).toBe(true);
     expect(state.queries).toHaveLength(2);
     expect(state.queries[1]).not.toContain('secret');
+  });
+
+  it('reports a venue the backend does not have as a rejection, after the legacy retry', async () => {
+    state.reply = (query) => ({
+      errors: [
+        {
+          message: query.includes('secret')
+            ? 'Unknown argument "secret" on field "Mutation.updatePrinterServerIp".'
+            : 'updatePrinterServerIp.venueNotFound',
+        },
+      ],
+    });
+
+    const err = await registerPrinterServerIp('venue-1', {
+      ip: '192.168.1.50',
+      quiet: true,
+    }).catch((e: unknown) => e);
+
+    expect(state.queries).toHaveLength(2);
+    expect(err).toBeInstanceOf(RegistrationRejectedError);
+    expect((err as RegistrationRejectedError).code).toBe(
+      'updatePrinterServerIp.venueNotFound'
+    );
+    expect((err as Error).message).not.toContain('venue-secret');
   });
 
   it('omits it before the server has one', async () => {
